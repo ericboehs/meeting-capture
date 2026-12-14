@@ -49,6 +49,12 @@ struct Options {
     /// Save a frame of shared screens each time the slide changes, by running
     /// meeting-capture-slides alongside each meeting (see SlideCapture).
     var slides = false
+    /// Slack: the huddle caption language to switch to, as a code from
+    /// slackCaptionLanguages. Nil leaves the huddle's language alone.
+    var slackCaptionLanguage: String?
+    /// Leave no file for a meeting where nothing was said, even when its
+    /// participant list was read.
+    var skipEmptyMeetings = false
     var once = false
     var follow = false
     var jsonToStdout = false
@@ -92,6 +98,14 @@ func usage() -> String {
                            meeting-capture-slides; pops the share out into
                            its own window (once per share); needs Screen
                            Recording permission
+      --slack-caption-language <code>
+                           Slack: switch a huddle's captions to this language
+                           (\(slackCaptionLanguages.keys.sorted().joined(separator: ", "))) when they start in another one.
+                           This changes the language for everyone in the
+                           huddle. Needs Slack's French interface for now
+      --skip-empty-meetings
+                           leave no file for a meeting where nothing was said,
+                           even if its participant list was read
       --interval <ms>      poll interval while in a meeting (default 250)
       --idle-interval <ms> poll interval while waiting for one (default 2000)
       --dir <path>         output directory (default $XDG_DATA_HOME/meeting-capture)
@@ -150,6 +164,13 @@ func parseOptions() -> Options {
         case "--popout-chat": options.popOutChat = true
         case "--people-snapshot": options.peopleSnapshot = true
         case "--slides": options.slides = true
+        case "--slack-caption-language":
+            let code = next(flag).lowercased()
+            guard slackCaptionLanguages[code] != nil else {
+                fail("unknown Slack caption language: \(code) (known: \(slackCaptionLanguages.keys.sorted().joined(separator: ", ")))")
+            }
+            options.slackCaptionLanguage = code
+        case "--skip-empty-meetings": options.skipEmptyMeetings = true
         case "--interval": options.intervalMs = UInt32(next(flag)) ?? options.intervalMs
         case "--idle-interval": options.idleIntervalMs = UInt32(next(flag)) ?? options.idleIntervalMs
         case "--dir": options.directory = (next(flag) as NSString).expandingTildeInPath
@@ -3233,15 +3254,22 @@ func slackHuddleCandidates(titles: [String]) -> [Int] {
     return huddles + eligible.filter { !huddles.contains($0) }
 }
 
-/// The huddle language to switch to, read from the Captions panel header,
-/// or nil when nothing should change. Slack shown in French says "Les
-/// sous-titres seront générés dans <langue>." and its huddles still start in
-/// English, so French captions are asked for; any other interface language
-/// is left alone.
-func slackCaptionLanguageSwitch(header: String) -> String? {
+/// Huddle caption languages --slack-caption-language accepts: each code with
+/// the language's name as French Slack's language dialog titles its radio
+/// button. Huddles in French Slack still start captioned in English, which
+/// writes French speech as English nonsense.
+let slackCaptionLanguages = ["fr": "Français (France)"]
+
+/// The radio button to choose in the huddle language dialog, read from the
+/// Captions panel header, or nil when nothing should change. French Slack
+/// says "Les sous-titres seront générés dans <langue>."; a header in another
+/// interface language is left alone, since its wording is not known here.
+func slackCaptionLanguageSwitch(header: String, want: String?) -> String? {
     let prefix = "Les sous-titres seront générés dans "
-    guard header.hasPrefix(prefix) else { return nil }
-    return header.dropFirst(prefix.count).hasPrefix("Français") ? nil : "Français (France)"
+    guard let want, header.hasPrefix(prefix) else { return nil }
+    let current = header.dropFirst(prefix.count)
+    let language = want.prefix { $0 != " " }
+    return current.hasPrefix(language) ? nil : want
 }
 
 /// One Captions-panel row from its static texts: [speaker, text…]. The panel
@@ -3450,6 +3478,25 @@ func captureSlackRoster(pid: pid_t, deadline: Date? = nil) -> RosterOutcome {
 
 /// The huddle ⋮ menu's "Show captions" entry, which opens a submenu.
 /// Only the French label has been seen; the English one is a guess.
+/// Which of the ⋮ → Show captions submenu's two options draws the overlay
+/// and which opens the side panel, from their AX titles, or nil when the
+/// titles are not ones known here. The titles say what each option does,
+/// while French Slack's visible labels have it the wrong way round
+/// (2026-11-25): « À côté de la vidéo » draws the overlay and « Dans la
+/// vidéo » opens the panel. Slack's French strings also carry a suffix,
+/// "(s’ouvre dans une nouvelle fenêtre)", so titles are matched by prefix.
+func slackCaptionOptionOrder(_ titles: [String]) -> (overlay: Int, panel: Int)? {
+    let overlayTitles = ["Sous-titres fermés"]
+    let panelTitles = ["Côte à côte"]
+    func index(of known: [String]) -> Int? {
+        let found = titles.indices.filter { index in known.contains { titles[index].hasPrefix($0) } }
+        return found.count == 1 ? found[0] : nil
+    }
+    guard titles.count == 2, let overlay = index(of: overlayTitles), let panel = index(of: panelTitles),
+          overlay != panel else { return nil }
+    return (overlay, panel)
+}
+
 func isSlackCaptionsMenuItem(_ title: String) -> Bool {
     let label = title.lowercased()
     return label.contains("sous-titres") || label.contains("caption")
@@ -3532,6 +3579,9 @@ final class SlackApp: MeetingApp {
     private var nextPanelTry = Date.distantPast
     /// Whether the huddle language was checked against Slack's interface
     /// language. Tries are spaced and capped like the panel's.
+    /// The language dialog's radio title to switch huddles to, from
+    /// --slack-caption-language. Nil leaves the language alone.
+    var captionLanguage: String?
     private var languageChecked = false
     private var languageTries = 0
     private var nextLanguageTry = Date.distantPast
@@ -3757,13 +3807,13 @@ final class SlackApp: MeetingApp {
     /// buttons and a Continuer button. The language is the huddle's, so this
     /// changes it for everyone in it, as Slack's own toast says.
     private func ensureLanguage(_ app: AXUIElement, pid: pid_t, now: Date) {
-        guard !languageChecked, languageTries < 2, now >= nextLanguageTry,
+        guard captionLanguage != nil, !languageChecked, languageTries < 2, now >= nextLanguageTry,
               let window = huddleWindow(app), let list = captionsPanelList(window),
               let header = findElement(from: list, where: {
                   axClasses($0).contains("p-huddle_event_log__header_text")
               }) else { return }
         let said = axStaticTexts(header).first ?? ""
-        guard let target = slackCaptionLanguageSwitch(header: said) else {
+        guard let target = slackCaptionLanguageSwitch(header: said, want: captionLanguage) else {
             languageChecked = true
             return
         }
@@ -3993,19 +4043,19 @@ final class SlackApp: MeetingApp {
     /// the overlay, which is what is read live, and the side panel, whose
     /// Captions tab keeps the whole huddle for the history and catch-up reads.
     ///
-    /// The submenu's two options are labelled the wrong way round in French
-    /// Slack (2026-11-25): the first, « À côté de la vidéo », draws the overlay
-    /// on the video, and the second, « Dans la vidéo », opens the side panel.
-    /// Their AX titles say what they really do ("Sous-titres fermés" and
-    /// "Côte à côte"). So options are taken by position.
+    /// The submenu's two options are told apart by their AX titles (see
+    /// slackCaptionOptionOrder), not their visible labels, which French Slack
+    /// has the wrong way round. Titles not known here fall back to position:
+    /// the overlay first, then the side panel, as Slack has always listed them.
     ///
     /// Slack opens a submenu on hover only (AXPress and AXShowMenu on its item
     /// do nothing), but its menus follow the keyboard, and keys posted to the
     /// process reach them even with Slack in the background. So the menu
-    /// button is pressed, then ↓ to the captions item, → into its submenu
-    /// (which highlights the first option) and ↩. An option already checked is
-    /// left alone, since choosing it again would switch it off. Anything
-    /// unexpected closes the menus and gives up.
+    /// button is pressed, then ↓ to the captions item and → into its submenu.
+    /// The option is then pressed through AX, with ↩ only as a guarded
+    /// fallback (see choose). An option already checked is left alone, since
+    /// choosing it again would switch it off. Anything unexpected closes the
+    /// menus and gives up.
     private func showCaptionsOverlay(_ window: AXUIElement, pid: pid_t) -> CaptionRequest {
         // The ⋮ button: the last menu button in the toolbar that holds Leave,
         // other than the participants list and the arrows beside the mic,
@@ -4055,6 +4105,9 @@ final class SlackApp: MeetingApp {
             for _ in 0..<3 where !menus().isEmpty { key(53) }
         }
 
+        /// The options' order, from their titles when known.
+        var order = (overlay: 0, panel: 1)
+        var orderLogged = false
         /// Open ⋮ → Show captions and return its submenu's two options.
         func openSubmenu() -> (overlay: AXUIElement, panel: AXUIElement)? {
             guard menus().isEmpty,
@@ -4071,7 +4124,14 @@ final class SlackApp: MeetingApp {
                   let sub = open.first(where: { !CFEqual($0, top) }),
                   items(sub).count == 2
             else { close(); return nil }
-            return (items(sub)[0], items(sub)[1])
+            let titles = items(sub).map { axString($0, kAXTitleAttribute) }
+            if let known = slackCaptionOptionOrder(titles) {
+                order = known
+            } else if !orderLogged {
+                orderLogged = true
+                status("Slack ⋮ menu: caption options \(titles) not known by title; taking them by position")
+            }
+            return (items(sub)[order.overlay], items(sub)[order.panel])
         }
         /// Either sign of a check: the class, or the checkmark drawn in it.
         func checked(_ item: AXUIElement) -> Bool {
@@ -4082,14 +4142,14 @@ final class SlackApp: MeetingApp {
         /// checks. Read the instant it opens, both came out unchecked with
         /// the overlay on (2026-11-25, seen on a screen recording), so it is
         /// read twice, a moment apart, and an option counts as off only if
-        /// both reads say so: Enter on an option that is on switches it off.
+        /// both reads say so: choosing an option that is on switches it off.
         func settledOff() -> (overlay: Bool, panel: Bool)? {
             usleep(400_000)
             guard let first = menus().last.map(items), first.count == 2 else { return nil }
             usleep(400_000)
             guard let second = menus().last.map(items), second.count == 2 else { return nil }
-            return (!checked(first[0]) && !checked(second[0]),
-                    !checked(first[1]) && !checked(second[1]))
+            return (!checked(first[order.overlay]) && !checked(second[order.overlay]),
+                    !checked(first[order.panel]) && !checked(second[order.panel]))
         }
         // Captions on screen mean the overlay is on, whatever the menu says.
         let overlayShowing = findElement(from: window) { axClasses($0).contains(self.overlayClass) } != nil
@@ -4106,18 +4166,37 @@ final class SlackApp: MeetingApp {
             return .unreachable
         }
         let seen = describe(off)
-        let plan = [0, 1].filter { $0 == 0 ? off.overlay && !overlayShowing : off.panel }
+        /// Choose the submenu option at `index` with AXPress, judged by its
+        /// effect: the menus close, as they do on a click. Return is only a
+        /// fallback, sent while the submenu is still open with the option
+        /// highlighted, read again just before: a Return that lands after the
+        /// menus have closed goes to whatever has focus in Slack, and could
+        /// send a draft message.
+        func choose(_ index: Int) -> String? {
+            guard let sub = menus().last, items(sub).count == 2 else { return nil }
+            AXUIElementPerformAction(items(sub)[index], kAXPressAction as CFString)
+            for _ in 0..<8 {
+                if menus().isEmpty { return "pressed" }
+                usleep(100_000)
+            }
+            guard let still = menus().last, items(still).count == 2, moveDown(in: still, to: index),
+                  let open = menus().last, items(open).count == 2, highlighted(open) == index
+            else { return nil }
+            key(36)
+            return "Return"
+        }
+        // The options to turn on, overlay first: true is the overlay.
+        let plan = [true, false].filter { $0 ? off.overlay && !overlayShowing : off.panel }
         var turnedOn: [String] = []
-        for (step, target) in plan.enumerated() {
+        for (step, overlay) in plan.enumerated() {
             if step > 0 {
-                // Read again before choosing: Enter on an option that is on
+                // Read again before choosing: choosing an option that is on
                 // switches it off.
-                guard openSubmenu() != nil, let now = settledOff(), target == 0 ? now.overlay : now.panel
+                guard openSubmenu() != nil, let now = settledOff(), overlay ? now.overlay : now.panel
                 else { close(); break }
             }
-            guard moveDown(in: menus().last ?? window, to: target) else { close(); break }
-            key(36)
-            turnedOn.append(target == 0 ? "overlay" : "side panel")
+            guard let how = choose(overlay ? order.overlay : order.panel) else { close(); break }
+            turnedOn.append("\(overlay ? "overlay" : "side panel") (\(how))")
             usleep(500_000)
             close()
             // Give the menus time to go, or the next opening finds them.
@@ -5262,9 +5341,11 @@ final class Session {
     private let rosterInbox = RosterInbox()
     private var rosterRunning = false
     private var rosterDone = false
-    /// A roster read before anything else was recorded. It waits here so a
-    /// meeting with no transcript (captions never turned on) leaves no file;
-    /// the first real event writes it ahead of itself.
+    /// With --skip-empty-meetings, a roster read before anything else was
+    /// recorded. It waits here so a meeting with no transcript (captions
+    /// never turned on) leaves no file; the first real event writes it ahead
+    /// of itself. Without the flag the roster is written at once: it is
+    /// sometimes the only record of who attended.
     var heldRoster: (snapshot: RosterSnapshot, at: Date)?
     /// An explicit re-read request waiting for its lull. Set by consuming
     /// the roster-now file; cleared when its snapshot lands (or its hunt
@@ -5716,7 +5797,7 @@ final class Session {
     /// `people` record in the jsonl carrying the names as a list, so it can be
     /// read by machine without parsing the sentence.
     func writeRoster(_ snapshot: RosterSnapshot, at date: Date, flushing: Bool = false) {
-        guard flushing || recorder != nil || !pendingWrites.isEmpty else {
+        guard flushing || !options.skipEmptyMeetings || recorder != nil || !pendingWrites.isEmpty else {
             heldRoster = (snapshot, date)
             if !options.quiet {
                 status("read the participant list (\(snapshot.headline)); it is recorded with the first caption")
@@ -7016,6 +7097,9 @@ func peopleSnapshot(app: MeetingApp, pid: pid_t, json: Bool, stateDirectory: Str
 }
 
 let options = parseOptions()
+for case let slack as SlackApp in supportedApps {
+    slack.captionLanguage = options.slackCaptionLanguage.flatMap { slackCaptionLanguages[$0] }
+}
 
 if options.subcommand == "people-snapshot" {
     guard AXIsProcessTrusted() else {

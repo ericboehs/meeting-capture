@@ -201,6 +201,20 @@ check "no meeting: install proceeds" "0" "$rc"
 unset -f launchctl
 rm -rf "$STATE"
 
+# --- Extra daemon flags ---------------------------------------------------
+
+flags_dir=$(mktemp -d)
+check "no flags file: no extra flags" "" "$(extra_flag_strings "$flags_dir/missing")"
+printf '%s\n' '# French huddles' '--slack-caption-language fr  # everyone in the huddle' '' '  --skip-empty-meetings' >"$flags_dir/flags"
+check "flags split into words, comments and blank lines dropped" \
+  "$(printf '    <string>%s</string>\n' --slack-caption-language fr --skip-empty-meetings)" \
+  "$(extra_flag_strings "$flags_dir/flags")"
+printf '%s' '--dir a&b<c>' >"$flags_dir/escape"
+check "XML special characters escaped; last line without newline read" \
+  "    <string>--dir</string>
+    <string>a&amp;b&lt;c&gt;</string>" "$(extra_flag_strings "$flags_dir/escape")"
+rm -rf "$flags_dir"
+
 # --- Summary --------------------------------------------------------------
 
 total=$((pass + fail))

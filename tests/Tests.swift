@@ -866,8 +866,10 @@ final class StubMeetingApp: MeetingApp {
     func treeReadiness(_ app: AXUIElement) -> TreeReadiness { stubReadiness }
 }
 
-func injectedSession(clock: FakeClock, app: MeetingApp = StubMeetingApp()) -> Session {
+func injectedSession(clock: FakeClock, app: MeetingApp = StubMeetingApp(),
+                     configure: (inout Options) -> Void = { _ in }) -> Session {
     var opts = Options()
+    configure(&opts)
     opts.quiet = true // LiveView goes non-interactive; status() still stderr
     // Never touch the real user state directory from tests.
     opts.stateDirectory = NSTemporaryDirectory() + "/mc-state-\(UUID().uuidString)"
@@ -957,13 +959,15 @@ do {
     expectTrue(jsonl.string.contains("\"lost_events\":0"), "recovery means zero events reported lost")
 }
 
-// A roster read before anything was recorded waits in memory: a meeting
-// whose captions never came on (a Slack huddle without them) leaves no file.
-// The first real event writes it, ahead of itself.
+// With --skip-empty-meetings, a roster read before anything was recorded
+// waits in memory: a meeting whose captions never came on (a Slack huddle
+// without them) leaves no file. The first real event writes it, ahead of
+// itself. Without the flag, the roster is written at once.
 do {
     let roster = RosterSnapshot(people: [RosterPerson(name: "A", key: "1"),
                                          RosterPerson(name: "B", key: "2")], expected: 2)
-    let quiet = injectedSession(clock: FakeClock(start: epoch, step: 0.25))
+    let skipping: (inout Options) -> Void = { $0.skipEmptyMeetings = true }
+    let quiet = injectedSession(clock: FakeClock(start: epoch, step: 0.25), configure: skipping)
     quiet.sleepFn = { _ in }
     quiet.writeRoster(roster, at: epoch)
     expectTrue(quiet.recorder == nil, "a roster alone does not start a transcript")
@@ -971,7 +975,7 @@ do {
     quiet.finish(at: epoch.addingTimeInterval(60))
     expectTrue(quiet.recorder == nil, "a meeting with nothing said leaves no file")
 
-    let s = injectedSession(clock: FakeClock(start: epoch, step: 0.25))
+    let s = injectedSession(clock: FakeClock(start: epoch, step: 0.25), configure: skipping)
     s.writeRoster(roster, at: epoch)
     let jsonl = MemorySink(path: "/tmp/held-roster.jsonl")
     let text = MemorySink(path: "/tmp/held-roster.txt")
@@ -985,6 +989,15 @@ do {
     }
     expectEqual(types, ["people", "slide"], "the held roster is written just before the first event")
     expectTrue(s.heldRoster == nil, "and only once")
+
+    let dir = NSTemporaryDirectory() + "mc-roster-\(UUID().uuidString)"
+    let kept = injectedSession(clock: FakeClock(start: epoch, step: 0.25)) { $0.directory = dir }
+    kept.sleepFn = { _ in }
+    kept.writeRoster(roster, at: epoch)
+    expectTrue(kept.heldRoster == nil, "by default the roster is not held")
+    expectTrue(kept.recorder != nil, "by default a roster alone starts a transcript: it records who attended")
+    kept.finish(at: epoch.addingTimeInterval(60))
+    try? FileManager.default.removeItem(atPath: dir)
 }
 
 // Caption history lands before the live captions held back while it was
@@ -1465,6 +1478,18 @@ do {
                "window names unreadable (no Screen Recording permission): not assumed out of view")
     expectTrue(!slackHuddleOutOfView(windows: [("other - DT - Slack", false)], title: "tech_mm"),
                "another hidden Slack window is not this huddle")
+    func order(_ titles: [String]) -> [Int]? { slackCaptionOptionOrder(titles).map { [$0.overlay, $0.panel] } }
+    expectEqual(order(["Sous-titres fermés", "Côte à côte"]), [0, 1], "French options by title: overlay, then panel")
+    expectEqual(order(["Côte à côte", "Sous-titres fermés"]), [1, 0], "reordered options still found by title")
+    expectEqual(order(["Sous-titres fermés (s’ouvre dans une nouvelle fenêtre)",
+                       "Côte à côte (s’ouvre dans une nouvelle fenêtre)"]), [0, 1],
+                "titles with Slack's new-window suffix match by prefix")
+    expectEqual(order(["À côté de la vidéo", "Dans la vidéo"]), nil,
+                "the visible labels, which French Slack has backwards, are never used to choose")
+    expectEqual(order(["Closed captions", "Side by side"]), nil,
+                "titles not known here: nil, and the caller falls back to position")
+    expectEqual(order(["Sous-titres fermés", "Sous-titres fermés"]), nil, "two options with the same title: nil")
+    expectEqual(order(["Sous-titres fermés"]), nil, "not two options: nil")
     expectTrue(isSlackCaptionsMenuItem("Afficher les sous-titres"), "French ⋮ menu captions entry")
     expectTrue(isSlackCaptionsMenuItem("Show captions"), "English ⋮ menu captions entry")
     expectTrue(!isSlackCaptionsMenuItem("Langue de l’appel d’équipe"), "the language submenu is not the captions one")
@@ -1504,11 +1529,17 @@ do {
                     "a chat id before the recording is not used")
         expectEqual(chatSentDate(id: "abc", startedAt: start, now: now), now, "a non-numeric chat id is not a time")
     }
-    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans English (US). "),
-                "Français (France)", "French Slack captioning in English switches to French")
-    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans Français (France). "),
+    let french = slackCaptionLanguages["fr"]
+    expectEqual(french, "Français (France)", "fr names the French radio button")
+    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans English (US). ", want: french),
+                "Français (France)", "French Slack captioning in English switches to French when asked")
+    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans English (US). ", want: nil),
+                nil, "without --slack-caption-language the language is left alone")
+    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans Français (France). ", want: french),
                 nil, "French Slack already captioning in French is left alone")
-    expectEqual(slackCaptionLanguageSwitch(header: "Captions will be generated in English (US)."),
+    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans Français (Canada). ", want: french),
+                nil, "another French variant counts as French")
+    expectEqual(slackCaptionLanguageSwitch(header: "Captions will be generated in English (US).", want: french),
                 nil, "English Slack is left alone")
 
     let a = k("T", "one"), b = k("E", "two"), c = k("T", "three"), d = k("E", "four"), e = k("T", "five")
