@@ -77,7 +77,7 @@ do {
     expectEqual(base, "20260824_144024-teams-weekly-sync", "base name is stamp, app and slug")
     // The slides directory sits beside the transcript under the same name.
     expectEqual(SlideCapture.arguments(pid: 42, selection: TeamsApp().slideSelection!, directory: "/t/\(base).slides"),
-                ["--wait", "--ocr", "--pid", "42", "--title", "Shared content", "--out", "/t/20260824_144024-teams-weekly-sync.slides"],
+                ["--wait", "--ocr", "--pid", "42", "--title", "Shared content", "--title", "Contenu partagé", "--out", "/t/20260824_144024-teams-weekly-sync.slides"],
                 "slide helper waits for the pid's share window and writes beside the transcript")
     expectEqual(SlideCapture.arguments(pid: 7, selection: MeetApp().slideSelection!, directory: "/t/m.slides"),
                 ["--wait", "--ocr", "--pid", "7", "--title", "Meet - ", "--meet-stage", "--out", "/t/m.slides"],
@@ -112,11 +112,12 @@ do {
     if !FileManager.default.fileExists(atPath: helper) {
         let script = """
         #!/bin/sh
-        # args: --wait --ocr --pid P --title T --out DIR ($8 is DIR)
-        echo '{"type":"slide","n":1,"at":1793216486,"path":"'"$8"'/0001-144126.jpg","reason":"first frame"}'
-        echo '{"type":"revisit","n":1,"at":1793216490,"path":"'"$8"'/0001-144126.jpg"}'
+        # args: --wait --ocr --pid P (--title T)... --out DIR: DIR comes last
+        for out in "$@"; do :; done
+        echo '{"type":"slide","n":1,"at":1793216486,"path":"'"$out"'/0001-144126.jpg","reason":"first frame"}'
+        echo '{"type":"revisit","n":1,"at":1793216490,"path":"'"$out"'/0001-144126.jpg"}'
         echo "[log] meeting-capture-slides: waiting" >&2
-        trap 'echo "{\\"type\\":\\"slide\\",\\"n\\":2,\\"at\\":1793216500,\\"path\\":\\"$8/0002-144140.jpg\\"}"; exit 0' TERM
+        trap 'echo "{\\"type\\":\\"slide\\",\\"n\\":2,\\"at\\":1793216500,\\"path\\":\\"$out/0002-144140.jpg\\"}"; exit 0' TERM
         while :; do sleep 0.1; done
         """
         FileManager.default.createFile(atPath: helper, contents: Data(script.utf8),
@@ -204,8 +205,8 @@ do {
     }
     expectTrue(SlideEvent.parse(#"{"type":"revisit","n":4,"at":1}"#) == nil, "a revisit without an image is ignored")
 }
-expectEqual(TeamsApp().shareWindowTitle, "Shared content", "Teams shares open in a Shared content window")
-expectTrue(SlackApp().shareWindowTitle == nil, "Slack has no share window of its own")
+expectEqual(TeamsApp().shareWindowTitles, ["Shared content", "Contenu partagé"], "Teams shares open in a Shared content window, in English or French")
+expectTrue(SlackApp().shareWindowTitles.isEmpty, "Slack has no share window of its own")
 
 // --- Telling Google Meet's speakers from what they said -------------------
 // Meet writes name, sentences, name, sentences... but prunes old captions off
@@ -865,8 +866,10 @@ final class StubMeetingApp: MeetingApp {
     func treeReadiness(_ app: AXUIElement) -> TreeReadiness { stubReadiness }
 }
 
-func injectedSession(clock: FakeClock, app: MeetingApp = StubMeetingApp()) -> Session {
+func injectedSession(clock: FakeClock, app: MeetingApp = StubMeetingApp(),
+                     configure: (inout Options) -> Void = { _ in }) -> Session {
     var opts = Options()
+    configure(&opts)
     opts.quiet = true // LiveView goes non-interactive; status() still stderr
     // Never touch the real user state directory from tests.
     opts.stateDirectory = NSTemporaryDirectory() + "/mc-state-\(UUID().uuidString)"
@@ -954,6 +957,47 @@ do {
     expectTrue(text.appends >= 2, "failed write was actually retried, not dropped")
     expectTrue(jsonl.string.contains("\"event\":\"stopped\""), "stopped event lands after recovery")
     expectTrue(jsonl.string.contains("\"lost_events\":0"), "recovery means zero events reported lost")
+}
+
+// With --skip-empty-meetings, a roster read before anything was recorded
+// waits in memory: a meeting whose captions never came on (a Slack huddle
+// without them) leaves no file. The first real event writes it, ahead of
+// itself. Without the flag, the roster is written at once.
+do {
+    let roster = RosterSnapshot(people: [RosterPerson(name: "A", key: "1"),
+                                         RosterPerson(name: "B", key: "2")], expected: 2)
+    let skipping: (inout Options) -> Void = { $0.skipEmptyMeetings = true }
+    let quiet = injectedSession(clock: FakeClock(start: epoch, step: 0.25), configure: skipping)
+    quiet.sleepFn = { _ in }
+    quiet.writeRoster(roster, at: epoch)
+    expectTrue(quiet.recorder == nil, "a roster alone does not start a transcript")
+    expectTrue(quiet.heldRoster != nil, "the roster is held for the first caption")
+    quiet.finish(at: epoch.addingTimeInterval(60))
+    expectTrue(quiet.recorder == nil, "a meeting with nothing said leaves no file")
+
+    let s = injectedSession(clock: FakeClock(start: epoch, step: 0.25), configure: skipping)
+    s.writeRoster(roster, at: epoch)
+    let jsonl = MemorySink(path: "/tmp/held-roster.jsonl")
+    let text = MemorySink(path: "/tmp/held-roster.txt")
+    s.recorder = Recorder(options: Options(), startedAt: epoch, mode: .elapsed(from: epoch),
+                          jsonlURL: URL(fileURLWithPath: jsonl.path),
+                          textURL: URL(fileURLWithPath: text.path),
+                          jsonl: jsonl, text: text)
+    s.noteSlide(SlideEvent(number: 1, at: epoch.addingTimeInterval(30), path: "/tmp/1.jpg", reason: "new"))
+    let types = jsonl.string.split(separator: "\n").compactMap {
+        (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["type"] as? String
+    }
+    expectEqual(types, ["people", "slide"], "the held roster is written just before the first event")
+    expectTrue(s.heldRoster == nil, "and only once")
+
+    let dir = NSTemporaryDirectory() + "mc-roster-\(UUID().uuidString)"
+    let kept = injectedSession(clock: FakeClock(start: epoch, step: 0.25)) { $0.directory = dir }
+    kept.sleepFn = { _ in }
+    kept.writeRoster(roster, at: epoch)
+    expectTrue(kept.heldRoster == nil, "by default the roster is not held")
+    expectTrue(kept.recorder != nil, "by default a roster alone starts a transcript: it records who attended")
+    kept.finish(at: epoch.addingTimeInterval(60))
+    try? FileManager.default.removeItem(atPath: dir)
 }
 
 // Caption history lands before the live captions held back while it was
@@ -1394,6 +1438,68 @@ do {
                     "- \(ws) - Slack",
                     "Huddle: #eert - \(ws) - Slack \u{1F3A4}",
                 ]), [2, 1], "Huddle-titled windows are searched first")
+    expectEqual(slackHuddleCandidates(titles: ["tech_clm - DT - Slack", "Appels d’équipe - DT - Slack [principal] 🏠🔊"]), [0],
+                "French Slack's main window, « [principal] », is skipped too")
+    expectEqual(slackHuddleTitle("tech_mm - DT - 3 new items - Slack"), "tech_mm",
+                "the unread count in a huddle window title is not part of its name")
+    expectEqual(slackRosterNames([
+        SlackTile(description: "Consulter le profil de Johan Rouve", texts: []),
+        SlackTile(description: "Consulter le profil de Ambre Gauci Dalle", texts: ["Ambre Gauci Dalle"]),
+        SlackTile(description: "Consulter le profil de Radwane", texts: ["Radwane", "Video"]),
+        SlackTile(description: "Consulter le profil de Radwane", texts: ["Radwane"]),
+    ]), ["Johan Rouve", "Ambre Gauci Dalle", "Radwane"],
+                "huddle tiles: names once each, your own named from the shared description wording")
+    expectEqual(slackRosterNames([SlackTile(description: "View profile of Ada", texts: [])]), [],
+                "a nameless tile with nothing to learn the wording from is left out, not guessed")
+    expectTrue(slackPanelRow(["Cédric Laverdure", "joined the huddle."]) == nil, "a join in the Captions panel is not speech")
+    expectTrue(slackPanelRow(["Julien MAZARS", "reacted "]) == nil, "nor is a reaction")
+    expectEqual(slackPanelRow(["Johan Rouve", "Mhm mhm"]), SegmentKey(speaker: "Johan Rouve", text: "Mhm mhm"), "speech is kept")
+    do {
+        let k = { (speaker: String, text: String) in SegmentKey(speaker: speaker, text: text) }
+        let panel = [k("A", "Bonjour à tous."), k("B", "Ouais."), k("A", "On commence par le point produit."),
+                     k("B", "Ouais."), k("C", "Dit pendant l'absence."), k("A", "Et ça aussi.")]
+        expectEqual(slackRowsAfter(panel, recorded: [k("A", "On commence par le point produit."), k("B", "Ouais.")]),
+                    [k("C", "Dit pendant l'absence."), k("A", "Et ça aussi.")],
+                    "catch-up: anchors on the longest recent line, skips the short one recorded after it")
+        expectEqual(slackRowsAfter([k("A", "Bonjour à tous. On commence."), k("C", "Après.")],
+                                   recorded: [k("A", "Bonjour à tous.")]),
+                    [k("C", "Après.")], "catch-up: a recorded line merged into a longer panel row still anchors")
+        expectTrue(slackRowsAfter(panel, recorded: [k("Z", "Jamais dit.")]) == nil,
+                   "catch-up: nothing recorded found in the panel means nothing to recover")
+        expectEqual(slackRowsAfter(panel, recorded: [k("A", "Et ça aussi.")]), [], "catch-up: nothing missed")
+    }
+    expectTrue(slackHuddleOutOfView(windows: [("tech_mm (canal) - DT - Slack [principal]", true), ("tech_mm - DT - Slack", false)],
+                                     title: "tech_mm"), "the full-screen huddle window on another Space is out of view")
+    expectTrue(slackHuddleOutOfView(windows: [("tech_mm (canal) - DT - Slack [principal]", true), ("tech_mm - DT - Slack", true)],
+                                    title: "tech_mm"), "coming back to the Space: on screen before the tree has it, still the huddle")
+    expectTrue(!slackHuddleOutOfView(windows: [("tech_mm (canal) - DT - Slack [principal]", true)], title: "tech_mm"),
+               "no huddle window left: the huddle is over")
+    expectTrue(!slackHuddleOutOfView(windows: [("", false), ("", true)], title: "tech_mm"),
+               "window names unreadable (no Screen Recording permission): not assumed out of view")
+    expectTrue(!slackHuddleOutOfView(windows: [("other - DT - Slack", false)], title: "tech_mm"),
+               "another hidden Slack window is not this huddle")
+    func order(_ titles: [String]) -> [Int]? { slackCaptionOptionOrder(titles).map { [$0.overlay, $0.panel] } }
+    expectEqual(order(["Sous-titres fermés", "Côte à côte"]), [0, 1], "French options by title: overlay, then panel")
+    expectEqual(order(["Côte à côte", "Sous-titres fermés"]), [1, 0], "reordered options still found by title")
+    expectEqual(order(["Sous-titres fermés (s’ouvre dans une nouvelle fenêtre)",
+                       "Côte à côte (s’ouvre dans une nouvelle fenêtre)"]), [0, 1],
+                "titles with Slack's new-window suffix match by prefix")
+    expectEqual(order(["À côté de la vidéo", "Dans la vidéo"]), nil,
+                "the visible labels, which French Slack has backwards, are never used to choose")
+    expectEqual(order(["Closed captions", "Side by side"]), nil,
+                "titles not known here: nil, and the caller falls back to position")
+    expectEqual(order(["Sous-titres fermés", "Sous-titres fermés"]), nil, "two options with the same title: nil")
+    expectEqual(order(["Sous-titres fermés"]), nil, "not two options: nil")
+    expectTrue(isSlackCaptionsMenuItem("Afficher les sous-titres"), "French ⋮ menu captions entry")
+    expectTrue(isSlackCaptionsMenuItem("Show captions"), "English ⋮ menu captions entry")
+    expectTrue(!isSlackCaptionsMenuItem("Langue de l’appel d’équipe"), "the language submenu is not the captions one")
+    expectTrue(isSlackLeaveButton(description: "Leave Huddle", classes: []), "English Leave button")
+    expectTrue(!isSlackLeaveButton(description: "Quitter l’appel d’équipe",
+                                    classes: ["c-button-unstyled", "p-huddle_channel_header_button__leave_button"]),
+               "the main window's channel-header Leave button is not the huddle window's")
+    expectTrue(isSlackLeaveButton(description: "Quitter l’appel d’équipe", classes: []), "French Leave button, typographic apostrophes")
+    expectTrue(isSlackLeaveButton(description: "", classes: ["c-button-unstyled", "leaveButton__wzISw"]), "Leave button by its class, any language")
+    expectTrue(!isSlackLeaveButton(description: "Quitter", classes: ["c-button"]), "another button is not the Leave button")
     expectEqual(slackHuddleCandidates(titles: ["x - Slack [Main]"]), [],
                 "main window alone means no search")
 
@@ -1413,6 +1519,28 @@ do {
     expectEqual(slackPanelRow(["Captions are being generated in English (US).", "Change huddle language"]), nil,
                 "panel header is not a row")
     expectEqual(slackPanelRow(["Travis Taylor"]), nil, "speaker alone is not a row")
+    do {
+        let start = Date(timeIntervalSince1970: 1_795_689_000), now = start.addingTimeInterval(300)
+        expectEqual(chatSentDate(id: "1795689131350", startedAt: start, now: now),
+                    Date(timeIntervalSince1970: 1_795_689_131.35), "a chat id within the recording is its send time")
+        expectEqual(chatSentDate(id: "2182001900396811720", startedAt: start, now: now), now,
+                    "a chat id far in the future is not a time")
+        expectEqual(chatSentDate(id: "1700000000000", startedAt: start, now: now), now,
+                    "a chat id before the recording is not used")
+        expectEqual(chatSentDate(id: "abc", startedAt: start, now: now), now, "a non-numeric chat id is not a time")
+    }
+    let french = slackCaptionLanguages["fr"]
+    expectEqual(french, "Français (France)", "fr names the French radio button")
+    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans English (US). ", want: french),
+                "Français (France)", "French Slack captioning in English switches to French when asked")
+    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans English (US). ", want: nil),
+                nil, "without --slack-caption-language the language is left alone")
+    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans Français (France). ", want: french),
+                nil, "French Slack already captioning in French is left alone")
+    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans Français (Canada). ", want: french),
+                nil, "another French variant counts as French")
+    expectEqual(slackCaptionLanguageSwitch(header: "Captions will be generated in English (US).", want: french),
+                nil, "English Slack is left alone")
 
     let a = k("T", "one"), b = k("E", "two"), c = k("T", "three"), d = k("E", "four"), e = k("T", "five")
     expectEqual(mergeCaptionPages([[a, b, c], [b, c, d], [c, d, e]]), [a, b, c, d, e],
@@ -1424,6 +1552,14 @@ do {
     expectEqual(mergeCaptionPages([[a, k("E", "Yeah.")], [k("E", "Yeah."), c, k("E", "Yeah.")]]),
                 [a, k("E", "Yeah."), c, k("E", "Yeah.")],
                 "a repeated short line survives stitching")
+    let grown = k("T", "three and more")
+    expectEqual(mergeNumberedCaptionPages([[(1, a), (2, b), (3, c)], [(2, b), (3, grown), (4, d)],
+                                           [(3, grown), (4, d), (5, e)], [(3, grown), (4, d), (5, e)]]),
+                [a, b, grown, d, e], "numbered rows read again while growing are kept once, latest wording")
+    expectEqual(mergeNumberedCaptionPages([[(2, b), (3, c)], [(1, a), (2, b)]]), [a, b, c],
+                "numbered rows sort by their number")
+    expectEqual(mergeNumberedCaptionPages([[(nil, a), (nil, b)], [(nil, b), (nil, c)]]), [a, b, c],
+                "rows without numbers stitch by text")
 
     let said = k("T", "I think it's this clustering, yeah, so.")
     expectEqual(trimCaptionHistory([a, b, said], against: [said]), [a, b],
@@ -1501,6 +1637,45 @@ do {
                 "a panel without a title row reports no count")
     expectEqual(rosterCount(from: ["In this meeting ()"]), nil,
                 "an empty parenthesised group is not a count")
+}
+
+// French Teams: the same title row reads « Dans cette réunion (20) » and
+// « Dans cette réunion, 20 au total ». Other sections (« Autres invités »)
+// list people who are not in the call and must neither count nor be counted.
+do {
+    expectEqual(rosterCount(from: ["Dans cette réunion (20)"]), 20,
+                "the French title row's parenthesised count reads")
+    expectEqual(rosterCount(from: ["Dans cette réunion, 20 au total"]), 20,
+                "the French section description's 'N au total' reads")
+    expectTrue(isInMeetingRosterSection(domID: "roster-title-section-9", texts: ["Dans cette réunion, 20 au total"]),
+               "the French in-meeting title is recognised by its text")
+    expectTrue(isInMeetingRosterSection(domID: "roster-title-section-9", texts: ["In this meeting (293)"]),
+               "the English in-meeting title is recognised by its text")
+    expectTrue(isInMeetingRosterSection(domID: "roster-title-section-2", texts: [""]),
+               "the in-meeting section is recognised by its id alone")
+    expectTrue(!isInMeetingRosterSection(domID: "roster-title-section-3", texts: ["Autres invités, 2 au total"]),
+               "other invitees are not the room")
+    expectTrue(!isInMeetingRosterSection(domID: "roster-title-section-4",
+                                         texts: ["Personnes ajoutées à la conversation (7)"]),
+               "people added to the chat are not the room")
+    expectEqual(bareName(from: "Ada Lovelace, Micro désactivé"), "Ada Lovelace",
+                "the French muted chip strips")
+    expectEqual(bareName(from: "Grace Hopper, Absent(e), Organisateur"), "Grace Hopper",
+                "French presence and role chips strip")
+    expectEqual(rosterBacklog("+12 de plus"), 12, "a translated unfetched placeholder still parses")
+}
+
+// Only people in the call are kept; with no section read at all, nobody is
+// dropped (an unrecognised layout lists everyone rather than no one).
+do {
+    let mixed = [RosterPerson(name: "In", key: "1", inMeeting: true),
+                 RosterPerson(name: "Invited", key: "2", inMeeting: false),
+                 RosterPerson(name: "Unknown", key: "3", inMeeting: nil)]
+    expectEqual(peopleInMeeting(mixed).map(\.name), ["In"],
+                "invitees and unplaced rows drop once sections are known")
+    let unplaced = [RosterPerson(name: "A", key: "1"), RosterPerson(name: "B", key: "2")]
+    expectEqual(peopleInMeeting(unplaced).map(\.name), ["A", "B"],
+                "with no sections read, everyone is kept")
 }
 
 // Row descriptions trail state chips: "Allen, Mary Catherine, Organizer,
@@ -1783,6 +1958,21 @@ do {
                 "a fully transparent window is not counted")
     expectEqual(refusal([window(other, "Desktop", -20, meeting), meetingWindow]), nil,
                 "a negative-layer window is not counted")
+
+    // LanguageTool for Desktop, measured 2026-12-03: a click-through overlay
+    // over the whole screen, listed above every app window.
+    let overlay = window(other, "LanguageTool for Desktop", 3, CGRect(x: 0, y: 0, width: 3008, height: 1692))
+    expectEqual(refusal([overlay, meetingWindow]), .covered("LanguageTool for Desktop"),
+                "without a hit test, an overlay is taken for a cover")
+    expectEqual(inputRefusal(at: button, pid: teams, windowFrame: meeting, windows: [overlay, meetingWindow],
+                             hitPID: teams), nil,
+                "the hit test lands in the target through the overlay: click")
+    expectEqual(inputRefusal(at: button, pid: teams, windowFrame: meeting, windows: [overlay, meetingWindow],
+                             hitPID: other), .covered("LanguageTool for Desktop"),
+                "the hit test lands in the other app: it really covers the point")
+    expectEqual(inputRefusal(at: button, pid: teams, windowFrame: meeting, windows: [overlay, chat, meetingWindow],
+                             hitPID: teams), .covered("another Microsoft Teams window"),
+                "past the overlay, the app's own other window on top is still the wrong window")
 
     expectEqual(refusal([meetingWindow], at: CGPoint(x: 50, y: 50)), .outsideWindow,
                 "a target outside its own window is refused, not clicked through to whatever is there")

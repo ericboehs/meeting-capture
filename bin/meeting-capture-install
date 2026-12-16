@@ -30,6 +30,9 @@ merge_script="${BASH_SOURCE[0]%/*}/meeting-capture-merge"
 merge_tool="$HOME/.local/bin/meeting-capture-merge"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/meeting-capture"
+# Daemon flags beyond the defaults below, e.g. `--slack-caption-language fr`
+# or `--skip-empty-meetings`, kept across reinstalls.
+flags_file="${XDG_CONFIG_HOME:-$HOME/.config}/meeting-capture/daemon-flags"
 stamp="$state_dir/source.sha256"
 log="$state_dir/launchd.log"
 cert_name="meeting-capture-signing"
@@ -106,6 +109,23 @@ refuse_mid_meeting() {
   echo "  $transcript" >&2
   echo "retry after the meeting ends, or pass --force" >&2
   return 1
+}
+
+# The extra daemon flags in <file> as plist <string> elements, XML-escaped.
+# Words split on whitespace, several to a line; `#` starts a comment. A
+# missing file means no extra flags.
+extra_flag_strings() { # extra_flag_strings <file>
+  local line word words
+  [[ -f $1 ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    read -ra words <<<"${line%%#*}"
+    for word in "${words[@]+"${words[@]}"}"; do
+      word=${word//&/&amp;}
+      word=${word//</&lt;}
+      word=${word//>/&gt;}
+      printf '    <string>%s</string>\n' "$word"
+    done
+  done <"$1"
 }
 
 # Stop the agent and start it again.
@@ -287,6 +307,7 @@ cat > "$plist" <<PLIST
     <string>--popout-chat</string>
     <string>--people-snapshot</string>
     <string>--slides</string>
+$(extra_flag_strings "$flags_file")
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -319,6 +340,7 @@ installed $label
   binary:      $binary
   plist:       $plist
   log:         $log
+  more flags:  $flags_file$([[ -f $flags_file ]] || echo " (none)")
   transcripts: ${XDG_DATA_HOME:-$HOME/.local/share}/meeting-capture
   slides:      <transcript>.slides/ beside each transcript (Teams screen shares)
   merge:       $merge_tool FRAGMENT.jsonl… (one meeting, split captures)

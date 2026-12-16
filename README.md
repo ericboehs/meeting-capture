@@ -48,6 +48,18 @@ launchctl kickstart -k gui/$UID/com.ericboehs.meeting-capture
 tail -f ~/.local/state/meeting-capture/launchd.log
 ```
 
+The agent runs with `--auto-captions --popout-captions --popout-chat
+--people-snapshot --slides`. To add flags, list them in
+`~/.config/meeting-capture/daemon-flags`; the installer reads that file on
+every install, so they survive rebuilds. Several flags may share a line, and
+`#` starts a comment:
+
+```sh
+# ~/.config/meeting-capture/daemon-flags
+--slack-caption-language fr
+--skip-empty-meetings
+```
+
 Uninstall with `./bin/meeting-capture-install uninstall`.
 
 Installing, uninstalling and reauthorizing all restart the daemon, which
@@ -107,6 +119,8 @@ write a second transcript of the same meeting.
 | `--popout-chat` | Open the meeting chat so it is recorded unattended; in Teams it also gets its own window |
 | `--people-snapshot` | Record who was in the meeting, once (Teams, Meet) |
 | `--slides` | Save each slide or page of a screen share as an image, with OCR text (Teams, Meet); see [Slides](#slides) |
+| `--slack-caption-language <code>` | Slack: switch a huddle's captions to this language (`fr`) when they start in another one. This changes the language for everyone in the huddle. Needs Slack's French interface for now |
+| `--skip-empty-meetings` | Leave no file for a meeting where nothing was said, even if its participant list was read |
 | `--dir <path>` | Output directory |
 | `--follow`, `--watch` | Watch whatever the running daemon is recording, never record |
 | `--interval <ms>` | Poll interval during a meeting (default 250) |

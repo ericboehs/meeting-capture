@@ -19,6 +19,7 @@
 
 import ApplicationServices
 import AppKit
+import Carbon
 import CoreGraphics
 import Foundation
 
@@ -48,6 +49,12 @@ struct Options {
     /// Save a frame of shared screens each time the slide changes, by running
     /// meeting-capture-slides alongside each meeting (see SlideCapture).
     var slides = false
+    /// Slack: the huddle caption language to switch to, as a code from
+    /// slackCaptionLanguages. Nil leaves the huddle's language alone.
+    var slackCaptionLanguage: String?
+    /// Leave no file for a meeting where nothing was said, even when its
+    /// participant list was read.
+    var skipEmptyMeetings = false
     var once = false
     var follow = false
     var jsonToStdout = false
@@ -91,6 +98,14 @@ func usage() -> String {
                            meeting-capture-slides; pops the share out into
                            its own window (once per share); needs Screen
                            Recording permission
+      --slack-caption-language <code>
+                           Slack: switch a huddle's captions to this language
+                           (\(slackCaptionLanguages.keys.sorted().joined(separator: ", "))) when they start in another one.
+                           This changes the language for everyone in the
+                           huddle. Needs Slack's French interface for now
+      --skip-empty-meetings
+                           leave no file for a meeting where nothing was said,
+                           even if its participant list was read
       --interval <ms>      poll interval while in a meeting (default 250)
       --idle-interval <ms> poll interval while waiting for one (default 2000)
       --dir <path>         output directory (default $XDG_DATA_HOME/meeting-capture)
@@ -149,6 +164,13 @@ func parseOptions() -> Options {
         case "--popout-chat": options.popOutChat = true
         case "--people-snapshot": options.peopleSnapshot = true
         case "--slides": options.slides = true
+        case "--slack-caption-language":
+            let code = next(flag).lowercased()
+            guard slackCaptionLanguages[code] != nil else {
+                fail("unknown Slack caption language: \(code) (known: \(slackCaptionLanguages.keys.sorted().joined(separator: ", ")))")
+            }
+            options.slackCaptionLanguage = code
+        case "--skip-empty-meetings": options.skipEmptyMeetings = true
         case "--interval": options.intervalMs = UInt32(next(flag)) ?? options.intervalMs
         case "--idle-interval": options.idleIntervalMs = UInt32(next(flag)) ?? options.idleIntervalMs
         case "--dir": options.directory = (next(flag) as NSString).expandingTildeInPath
@@ -521,10 +543,19 @@ enum InputRefusal: Equatable, CustomStringConvertible {
 
 /// Would input at `point` land in the window with frame `windowFrame`, owned
 /// by `pid`? Nil means yes. Pure, so it is testable.
+///
+/// `hitPID` is the app the accessibility hit test finds at the point. Some
+/// apps lay click-through windows over the whole screen — LanguageTool for
+/// Desktop's "LanguageTool Overlay", measured at layer 3 with alpha 1 — and
+/// the window list cannot tell them from a real cover. The hit test, like the
+/// click itself, passes through them; when it lands in the target app, other
+/// apps' windows at the point are not in the way. The frame check still picks
+/// the right window of the app.
 func inputRefusal(at point: CGPoint, pid: pid_t, windowFrame: CGRect,
-                  windows: [ScreenWindow]) -> InputRefusal? {
+                  windows: [ScreenWindow], hitPID: pid_t? = nil) -> InputRefusal? {
     guard windowFrame.width > 0, windowFrame.height > 0 else { return .offscreen }
     guard windowFrame.contains(point) else { return .outsideWindow }
+    let windows = hitPID == pid ? windows.filter { $0.pid == pid } : windows
     guard let under = windowUnder(point, in: windows) else { return .offscreen }
     if under.pid == pid, framesMatch(under.bounds, windowFrame) { return nil }
     return .covered(under.pid == pid ? "another \(under.owner) window" : under.owner)
@@ -535,7 +566,17 @@ func liveInputRefusal(at point: CGPoint, in window: AXUIElement, pid: pid_t) -> 
     if sessionLocked() { return .locked }
     let (origin, size) = axFrame(window)
     return inputRefusal(at: point, pid: pid, windowFrame: CGRect(origin: origin, size: size),
-                        windows: screenWindows())
+                        windows: screenWindows(), hitPID: axHitPID(at: point))
+}
+
+/// The app owning the accessibility element at `point`, or nil when the hit
+/// test fails.
+func axHitPID(at point: CGPoint) -> pid_t? {
+    var element: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y),
+                                           &element) == .success, let element else { return nil }
+    var pid: pid_t = 0
+    return AXUIElementGetPid(element, &pid) == .success ? pid : nil
 }
 
 /// Bring the app forward and wait, briefly, until it really is in front.
@@ -990,6 +1031,17 @@ final class LiveView {
     }
 }
 
+/// When a chat message was sent, from its id when that id is a millisecond
+/// timestamp falling within this recording, else now. Teams ids are usually
+/// such timestamps, but not always: on 2026-11-26 one read 2182001900396811720,
+/// a date millions of years ahead, and since stamps never move backwards every
+/// later line of the meeting was stamped with it and written without a time.
+func chatSentDate(id: String, startedAt: Date, now: Date) -> Date {
+    guard let millis = Double(id) else { return now }
+    let sent = Date(timeIntervalSince1970: millis / 1000)
+    return sent > startedAt && sent <= now.addingTimeInterval(60) ? sent : now
+}
+
 func elapsedString(from start: Date, to end: Date) -> String {
     let total = max(0, Int(end.timeIntervalSince(start)))
     return String(format: "%02d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60)
@@ -1331,6 +1383,8 @@ struct SegmentKey: Hashable {
 
 final class SegmentHistory {
     private var keys: [SegmentKey] = []
+    /// The newest segments held, oldest first.
+    func recent(_ count: Int) -> [SegmentKey] { Array(keys.suffix(count)) }
     /// Segments already dropped off the front of `keys`.
     private var dropped = 0
     /// The widest window absorbed so far, which sets how much has to be kept.
@@ -1567,6 +1621,25 @@ protocol MeetingApp {
     /// [] when there is none to read. Runs under UIAutomation.
     func captionHistoryStep(_ app: AXUIElement) -> [SegmentKey]?
 
+    /// True while captions are not on yet, so there is no history to read
+    /// and the read waits rather than giving up: the transcript panel only
+    /// starts filling once someone turns captions on.
+    func captionHistoryWaiting(_ app: AXUIElement) -> Bool
+
+    /// True while the meeting window still exists but cannot be read: on
+    /// another Space (full screen) or minimised. The session pauses instead
+    /// of ending. `title` is the session's meeting title.
+    func meetingOutOfView(pid: pid_t, title: String) -> Bool
+
+    /// True while the meeting window the tree can still see is minimised.
+    /// It keeps its Leave button, so the meeting looks up, but its captions
+    /// stop updating until it is restored.
+    func meetingMinimized(_ app: AXUIElement) -> Bool
+
+    /// The meeting window is back in view: the next history read is a
+    /// catch-up, returning only what was said while it was out of view.
+    func beginCaptionCatchUp()
+
     /// Called every poll while a meeting is being recorded, so an app can keep
     /// the surfaces it reads from readable — Teams stops updating a meeting
     /// window that another window completely covers, and its chat panel may
@@ -1615,10 +1688,11 @@ protocol MeetingApp {
     /// detection uses should keep waking until both hold.
     func treeReadiness(_ app: AXUIElement) -> TreeReadiness
 
-    /// Title of the window this app shows a screen share in, matched as a
-    /// substring, for --slides. nil: shares appear inside the meeting window
-    /// alongside video, which slide capture can't single out yet.
-    var shareWindowTitle: String? { get }
+    /// Titles of the window this app shows a screen share in, one per UI
+    /// language, each matched as a substring, for --slides. Empty: shares
+    /// appear inside the meeting window alongside video, which slide capture
+    /// can't single out yet.
+    var shareWindowTitles: [String] { get }
 
     /// How the slide helper finds the share, for --slides: its window
     /// selection arguments. nil: slides aren't supported for this app.
@@ -1631,8 +1705,10 @@ protocol MeetingApp {
 }
 
 extension MeetingApp {
-    var shareWindowTitle: String? { nil }
-    var slideSelection: [String]? { shareWindowTitle.map { ["--title", $0] } }
+    var shareWindowTitles: [String] { [] }
+    var slideSelection: [String]? {
+        shareWindowTitles.isEmpty ? nil : shareWindowTitles.flatMap { ["--title", $0] }
+    }
     // Teams-style: an utterance is done when its element disappears.
     var finalizesWhenSuperseded: Bool { false }
     var idleFinalizeSeconds: TimeInterval? { nil }
@@ -1668,6 +1744,10 @@ extension MeetingApp {
     func resetCaptureState() {}
     // No app but Slack keeps a scrollable transcript we can read back.
     func captionHistoryStep(_ app: AXUIElement) -> [SegmentKey]? { [] }
+    func captionHistoryWaiting(_ app: AXUIElement) -> Bool { false }
+    func meetingOutOfView(pid: pid_t, title: String) -> Bool { false }
+    func meetingMinimized(_ app: AXUIElement) -> Bool { false }
+    func beginCaptionCatchUp() {}
     // Only Teams parks a covered window; everyone else keeps rendering.
     func maintainSurfaces(_ app: AXUIElement, pid: pid_t, now: Date,
                           popOutCaptions: Bool, popOutChat: Bool, popOutShare: Bool) {}
@@ -1945,16 +2025,34 @@ func rosterCount(from candidates: [String]) -> Int? {
         }
     }
     for text in candidates {
-        if let range = text.range(of: "(\\d+) total", options: .regularExpression) {
-            let upTo = text.index(range.upperBound, offsetBy: -" total".count)
-            if let n = Int(text[range.lowerBound..<upTo]) { return n }
+        // "293 total" in English, "20 au total" in French.
+        if let range = text.range(of: "(\\d+) (au )?total", options: .regularExpression),
+           let digits = text[range].split(separator: " ").first, let n = Int(digits) {
+            return n
         }
     }
     return nil
 }
 
+/// The People panel splits its rows into sections, each under a title row
+/// whose DOM id is `roster-title-section-<n>`: "In this meeting" / « Dans
+/// cette réunion » (seen live as section 2), then people who were invited or
+/// added to the chat but are not in the call (« Autres invités », « Personnes
+/// ajoutées à la conversation », sections 3 and 4). Only the first is the room.
+/// Recognised by its text in the languages known here, or by that id.
+let rosterInMeetingPhrases = ["In this meeting", "Dans cette réunion"]
+let rosterInMeetingSectionID = "roster-title-section-2"
+
+func isInMeetingRosterSection(domID: String, texts: [String]) -> Bool {
+    if domID == rosterInMeetingSectionID { return true }
+    return texts.contains { text in rosterInMeetingPhrases.contains { text.hasPrefix($0) } }
+}
+
+/// Trailing state chips on a row's description, in English and French.
 private let rosterStateWords: Set<String> = ["Muted", "Unmuted", "Organizer",
-    "Speaking", "Sharing", "Presenting", "Pinned", "Spotlighted", "On hold"]
+    "Speaking", "Sharing", "Presenting", "Pinned", "Spotlighted", "On hold",
+    "Micro désactivé", "Micro activé", "Organisateur", "Organisatrice", "En réunion",
+    "Acceptée", "Accepté", "Absent(e)", "Absent du bureau", "Hors connexion", "Disponible"]
 
 /// A row's description is "<Name>[, <state>]…" — "Allen, Mary Catherine,
 /// Organizer, Muted". The trailing states are chips, not parts of the name;
@@ -1983,10 +2081,14 @@ func bareName(from description: String) -> String {
 ///
 /// What it really means is "the server has not sent these yet", and the only
 /// thing that helps is waiting at the bottom of the list.
-func isRosterExpander(_ text: String) -> Bool { text == "See more" }
+///
+/// The French labels are educated guesses: no French roster long enough to
+/// paginate has been seen yet.
+func isRosterExpander(_ text: String) -> Bool { ["See more", "Afficher plus", "Voir plus"].contains(text) }
+/// "+203 more" — or its translation: a leading "+<number>" and a word after.
 func rosterBacklog(_ text: String) -> Int? {
-    guard text.hasPrefix("+"), text.hasSuffix(" more") else { return nil }
-    return Int(text.dropFirst().dropLast(" more".count))
+    guard let range = text.range(of: "^\\+(\\d+) \\S", options: .regularExpression) else { return nil }
+    return Int(text[range].dropFirst().split(separator: " ")[0])
 }
 
 /// One person on the roster. `key` is the DOM id's tail after
@@ -1995,6 +2097,17 @@ func rosterBacklog(_ text: String) -> Int? {
 struct RosterPerson {
     let name: String
     let key: String
+    /// Whether the row sits in the "In this meeting" section: true or false
+    /// when its section title was read, nil when it was scrolled out of view.
+    var inMeeting: Bool? = nil
+}
+
+/// Keep only the people in the call. Rows whose section was never seen count
+/// only when nothing at all was classified (an unrecognised layout), so an
+/// unknown Teams falls back to listing everyone rather than no one.
+func peopleInMeeting(_ people: [RosterPerson]) -> [RosterPerson] {
+    guard people.contains(where: { $0.inMeeting != nil }) else { return people }
+    return people.filter { $0.inMeeting == true }
 }
 
 /// Who the People panel listed, and whether that is everyone.
@@ -2049,9 +2162,23 @@ func rosterPeople(in panel: AXUIElement) -> [RosterPerson] {
         }
         for child in axChildren(e) { scanAvatar(child, depth + 1, &name) }
     }
+    func hasMic(_ e: AXUIElement, _ depth: Int) -> Bool {
+        guard depth < 15 else { return false }
+        if axDomID(e).hasPrefix("roster-mic-button-") { return true }
+        return axChildren(e).contains { hasMic($0, depth + 1) }
+    }
+    // Section titles come before their rows in tree order. Rows above the
+    // first title in view belong to a section scrolled off the top; only
+    // people in the call show a microphone, so that decides for them.
+    var section: Bool?
     func scan(_ e: AXUIElement, _ depth: Int) {
         guard depth < 60 else { return }
         let domid = axDomID(e)
+        if domid.hasPrefix("roster-title-section") {
+            section = isInMeetingRosterSection(
+                domID: domid, texts: [axDescription(e), axString(e, kAXTitleAttribute)] + axStaticTexts(e))
+            return
+        }
         if domid.hasPrefix("calling-roster-item-") {
             let key = String(domid.dropFirst("calling-roster-item-".count))
             if !seen.contains(key) {
@@ -2059,7 +2186,8 @@ func rosterPeople(in panel: AXUIElement) -> [RosterPerson] {
                 var name = ""
                 scanAvatar(e, 0, &name)
                 if name.isEmpty { name = bareName(from: axDescription(e)) }
-                if !name.isEmpty { people.append(RosterPerson(name: name, key: key)) }
+                let inMeeting = section ?? (hasMic(e, 0) ? true : nil)
+                if !name.isEmpty { people.append(RosterPerson(name: name, key: key, inMeeting: inMeeting)) }
             }
             return // rows do not nest rows
         }
@@ -2075,8 +2203,17 @@ func axActionNames(_ element: AXUIElement) -> [String] {
     return names as? [String] ?? []
 }
 
+/// The People panel: described "Participants" in both English and French.
+/// In French the toolbar button that opens it is described "Participants"
+/// too (in English it says "People"), so buttons never count.
+func isRosterPanel(_ element: AXUIElement) -> Bool {
+    axDescription(element) == "Participants"
+        && axDomID(element) != "roster-button"
+        && axString(element, kAXRoleAttribute) != kAXButtonRole
+}
+
 func rosterPanel(in window: AXUIElement) -> AXUIElement? {
-    findElement(from: window, where: { axDescription($0) == "Participants" })
+    findElement(from: window, where: isRosterPanel)
 }
 
 /// The long roster's paginator is not a button. It is an AXStaticText reading
@@ -2098,10 +2235,19 @@ func rosterBacklog(in panel: AXUIElement) -> Int? {
 }
 
 func rosterCount(in panel: AXUIElement) -> Int? {
+    // Only the "In this meeting" title counts the room; the sections below it
+    // ("Others invited (2)") count people who are not there.
     if let title = findElement(from: panel, where: {
-        axDomID($0).hasPrefix("roster-title-section")
+        let id = axDomID($0)
+        return id.hasPrefix("roster-title-section")
+            && isInMeetingRosterSection(domID: id, texts: [axDescription($0)] + axStaticTexts($0))
     }), let count = rosterCount(from: [axDescription(title)] + axStaticTexts(title)) {
         return count
+    }
+    // A section title that is not the room's means the room's own title is
+    // scrolled out of view: no count, rather than another section's.
+    if findElement(from: panel, where: { axDomID($0).hasPrefix("roster-title-section") }) != nil {
+        return nil
     }
     // Newer Teams builds drop that id and put the total in a heading instead:
     // "In this meeting (284)".
@@ -2124,7 +2270,11 @@ func rosterCount(in panel: AXUIElement) -> Int? {
 /// window, and the next wheel would scroll it.
 func scrollRoster(_ panel: AXUIElement, direction: Int32,
                   in window: AXUIElement, pid: pid_t) -> CGPoint? {
-    let root = findElement(from: panel, where: { axDescription($0) == "Attendees" }) ?? panel
+    // The scrolling list: "Attendees" in English builds that label it, else the
+    // panel's outline (French labels it "Participants", like the panel).
+    let root = findElement(from: panel, where: { axDescription($0) == "Attendees" })
+        ?? findElement(from: panel, where: { axString($0, kAXRoleAttribute) == kAXOutlineRole })
+        ?? panel
     let (origin, size) = axFrame(root)
     let point = CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height * 0.6)
     func blocked() -> Bool {
@@ -2175,7 +2325,7 @@ func fullestRosterPanel(in window: AXUIElement) -> AXUIElement? {
     var panels: [AXUIElement] = []
     func collect(_ element: AXUIElement, depth: Int) {
         guard depth < 80 else { return }
-        if axDescription(element) == "Participants" { panels.append(element); return }
+        if isRosterPanel(element) { panels.append(element); return }
         for child in axChildren(element) { collect(child, depth: depth + 1) }
     }
     collect(window, depth: 0)
@@ -2328,14 +2478,21 @@ func captureTeamsRoster(pid: pid_t, deadline: Date? = nil) -> RosterOutcome {
     @discardableResult
     func mergeViewport() -> Int {
         let before = seen.count
-        for person in rosterPeople(in: panel) where seen.insert(person.key).inserted {
-            people.append(person)
+        for person in rosterPeople(in: panel) {
+            if seen.insert(person.key).inserted {
+                people.append(person)
+            } else if person.inMeeting != nil,
+                      let index = people.firstIndex(where: { $0.key == person.key }),
+                      people[index].inMeeting == nil {
+                // Seen first with its section title out of view; now known.
+                people[index].inMeeting = person.inMeeting
+            }
         }
         return seen.count - before
     }
     mergeViewport()
 
-    if expected == nil || people.count < expected! {
+    if expected == nil || peopleInMeeting(people).count < expected! {
         // The paginator sits just below the last rendered row and is otherwise
         // clipped away. Grow to the bottom of this display to reveal it.
         let windowFrame = axFrame(window)
@@ -2364,7 +2521,7 @@ func captureTeamsRoster(pid: pid_t, deadline: Date? = nil) -> RosterOutcome {
         var stale = 0
         var interrupted = false
         for _ in 0..<400 {
-            if let expected, seen.count >= expected { break }
+            if let expected, peopleInMeeting(people).count >= expected { break }
             if let deadline, Date() >= deadline { break }
             // The tree moves under us — expansion opens new panels and
             // virtualized roots swap on scroll — so never search a held
@@ -2417,6 +2574,7 @@ func captureTeamsRoster(pid: pid_t, deadline: Date? = nil) -> RosterOutcome {
         }
     }
 
+    people = peopleInMeeting(people)
     people.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     guard !people.isEmpty else { return .failed("the People panel listed nobody") }
     return .captured(RosterSnapshot(people: people, expected: expected))
@@ -2451,8 +2609,9 @@ enum TeamsChatClasses {
 final class TeamsApp: MeetingApp {
     let id = "teams"
     let displayName = "Microsoft Teams"
-    // Teams opens a viewed share in a window of its own: "Shared content | <meeting>".
-    let shareWindowTitle: String? = "Shared content"
+    // Teams opens a viewed share in a window of its own: "Shared content | <meeting>",
+    // « Contenu partagé | <meeting> » in French.
+    let shareWindowTitles = ["Shared content", "Contenu partagé"]
     let processPattern = "Microsoft Teams.app/Contents/MacOS/MSTeams"
     let captionPressToggles = true
     // The People panel lists everyone, expandable page by page — with real
@@ -2729,10 +2888,12 @@ final class TeamsApp: MeetingApp {
         popOutShare(app, pid: pid, window: window)
     }
 
-    /// A popped-out share: its title starts with "Shared content".
+    /// A popped-out share: its title starts with "Shared content" (or its translation).
     private func shareWindow(_ app: AXUIElement) -> AXUIElement? {
-        guard let title = shareWindowTitle else { return nil }
-        return axWindows(app).first { axString($0, kAXTitleAttribute).contains(title) }
+        axWindows(app).first { window in
+            let title = axString(window, kAXTitleAttribute)
+            return shareWindowTitles.contains { title.contains($0) }
+        }
     }
 
     /// Press the share's "Pop out" with a real click (Teams' WebView ignores
@@ -3006,8 +3167,12 @@ final class TeamsApp: MeetingApp {
         let prior = bringToFront(pid: pid, window: standardWindow(app))
         defer { usleep(250_000); restoreFrontmost(prior) }
         let source = CGEventSource(stateID: .privateState)
-        let keyA: CGKeyCode = 0
-        guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyA, keyDown: true),
+        // A virtual key code is a physical position, not a letter: code 0 is
+        // A on QWERTY but Q on AZERTY, where ⇧⌘Q logs the user out. So find
+        // whichever key types "a" in the layout in use right now, and press
+        // nothing if there is none.
+        guard let keyA = keyCode(typing: "a"),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: keyA, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: keyA, keyDown: false) else {
             return .unreachable
         }
@@ -3048,16 +3213,63 @@ final class TeamsApp: MeetingApp {
     }
 }
 
+/// The virtual key that types `character` (unmodified) in the current
+/// keyboard layout, or nil when no key does. Synthesized shortcuts must go
+/// through this: key codes name physical keys, and the letter on them depends
+/// on the layout. Looked up per press so a layout switch is honoured.
+func keyCode(typing character: String) -> CGKeyCode? {
+    guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
+            ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+          let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+    let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+    return data.withUnsafeBytes { buffer -> CGKeyCode? in
+        guard let layout = buffer.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
+        for code in 0..<128 {
+            var deadKeys: UInt32 = 0
+            var length = 0
+            var chars = [UniChar](repeating: 0, count: 4)
+            let status = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), 0,
+                                        UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                                        &deadKeys, chars.count, &length, &chars)
+            if status == noErr, String(utf16CodeUnits: chars, count: length) == character {
+                return CGKeyCode(code)
+            }
+        }
+        return nil
+    }
+}
+
 // MARK: - Slack
 
 /// Which Slack windows might hold a huddle, in the order to search them:
 /// "Huddle…"-titled windows first (the cheap, common case), then any other
-/// secondary window. The main workspace window, marked "[Main]", is skipped —
-/// its tree is huge and a popped-out huddle never lives there.
+/// secondary window. The main workspace window, marked "[Main]" (« [principal] »
+/// in French), is skipped — its tree is huge and a popped-out huddle never
+/// lives there.
 func slackHuddleCandidates(titles: [String]) -> [Int] {
-    let eligible = titles.indices.filter { !titles[$0].contains("[Main]") }
+    let eligible = titles.indices.filter { index in
+        !["[Main]", "[principal]"].contains { titles[index].contains($0) }
+    }
     let huddles = eligible.filter { titles[$0].hasPrefix("Huddle") }
     return huddles + eligible.filter { !huddles.contains($0) }
+}
+
+/// Huddle caption languages --slack-caption-language accepts: each code with
+/// the language's name as French Slack's language dialog titles its radio
+/// button. Huddles in French Slack still start captioned in English, which
+/// writes French speech as English nonsense.
+let slackCaptionLanguages = ["fr": "Français (France)"]
+
+/// The radio button to choose in the huddle language dialog, read from the
+/// Captions panel header, or nil when nothing should change. French Slack
+/// says "Les sous-titres seront générés dans <langue>."; a header in another
+/// interface language is left alone, since its wording is not known here.
+func slackCaptionLanguageSwitch(header: String, want: String?) -> String? {
+    let prefix = "Les sous-titres seront générés dans "
+    guard let want, header.hasPrefix(prefix) else { return nil }
+    let current = header.dropFirst(prefix.count)
+    let language = want.prefix { $0 != " " }
+    return current.hasPrefix(language) ? nil : want
 }
 
 /// One Captions-panel row from its static texts: [speaker, text…]. The panel
@@ -3068,14 +3280,75 @@ func slackPanelRow(_ texts: [String]) -> SegmentKey? {
     let speaker = texts[0]
     let text = texts.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespaces)
     guard !text.isEmpty, !speaker.hasPrefix("Captions are being generated"),
-          text != "Change huddle language" else { return nil }
+          text != "Change huddle language", !isSlackPanelNotice(text) else { return nil }
     return SegmentKey(speaker: speaker, text: text)
+}
+
+/// The Captions-panel rows said after the last lines already recorded, or
+/// nil when nothing recorded can be found in the panel. `recorded` is the
+/// tail of what was written, oldest first.
+///
+/// The panel can merge a speaker's consecutive lines into one row, so a
+/// recorded line matches a row that contains it. Short lines ("Ouais.")
+/// recur, so the anchor is the longest recent line, and the shorter ones
+/// recorded after it are then skipped off the front of what follows.
+func slackRowsAfter(_ rows: [SegmentKey], recorded: [SegmentKey]) -> [SegmentKey]? {
+    let tail = Array(recorded.suffix(10))
+    let byLength = tail.indices.sorted { tail[$0].text.count > tail[$1].text.count }
+    for anchor in byLength {
+        let line = tail[anchor]
+        guard let row = rows.lastIndex(where: { $0.speaker == line.speaker && $0.text.contains(line.text) })
+        else { continue }
+        var missed = Array(rows[(row + 1)...])
+        for later in tail[(anchor + 1)...] {
+            guard let first = missed.first, first.speaker == later.speaker,
+                  first.text.contains(later.text) || later.text.contains(first.text) else { continue }
+            missed.removeFirst()
+        }
+        return missed
+    }
+    return nil
+}
+
+/// Whether a window list still holds this huddle's window while the
+/// accessibility tree cannot see it: a Slack window that is not the main one
+/// and carries the huddle's title. On screen or not: coming back to a full
+/// screen Space, the window server shows it on screen a moment before the
+/// accessibility tree has it again (2026-11-25). Only its closing ends the
+/// huddle. Names need Screen Recording permission; without it no window
+/// matches and the caller falls back to ending the session.
+func slackHuddleOutOfView(windows: [(name: String, onScreen: Bool)], title: String) -> Bool {
+    let hidden = windows.filter { !$0.name.isEmpty }
+    return slackHuddleCandidates(titles: hidden.map(\.name))
+        .contains { slackHuddleTitle(hidden[$0].name) == title }
+}
+
+/// A Captions-panel row that is an event, not speech. Slack writes these in
+/// English even in French ("Cédric joined the huddle.", "… reacted 👍").
+func isSlackPanelNotice(_ text: String) -> Bool {
+    ["joined the huddle.", "left the huddle."].contains(text) || text.hasPrefix("reacted")
 }
 
 /// Stitch pages read top to bottom out of a virtualized list into one run.
 /// Consecutive pages overlap; a page wholly inside what is already held adds
 /// nothing. Pages that do not overlap at all are appended (a jump too far
 /// for the overscan), which can only lose order, never words.
+/// Stitch pages whose rows carry the virtual list's own row number, as
+/// Slack's do (AXDOMIdentifier "282", "283", …). The number says where a row
+/// belongs, so a row read twice is kept once, in its latest wording: the
+/// newest rows grow while the list is read, and stitching by text appended
+/// every page again (2026-11-26: 303 rows read, 78 distinct). Falls back to
+/// stitching by text when any row has no number.
+func mergeNumberedCaptionPages(_ pages: [[(index: Int?, key: SegmentKey)]]) -> [SegmentKey] {
+    let rows = pages.joined()
+    guard rows.allSatisfy({ $0.index != nil }) else {
+        return mergeCaptionPages(pages.map { $0.map(\.key) })
+    }
+    var byIndex: [Int: SegmentKey] = [:]
+    for row in rows { byIndex[row.index!] = row.key }
+    return byIndex.keys.sorted().map { byIndex[$0]! }
+}
+
 func mergeCaptionPages(_ pages: [[SegmentKey]]) -> [SegmentKey] {
     var merged: [SegmentKey] = []
     for page in pages where !page.isEmpty {
@@ -3134,9 +3407,115 @@ func slackHuddleTitle(_ raw: String) -> String {
     }
     var parts = (" " + title).components(separatedBy: " - ")
     if parts.count > 1, parts.last!.hasPrefix("Slack") { parts.removeLast() }
+    // "3 new items" / « 3 nouveaux éléments »: the unread count, not a name.
+    if parts.count > 1, parts.last!.range(of: "^\\d+ \\S", options: .regularExpression) != nil {
+        parts.removeLast()
+    }
     if parts.count > 1 { parts.removeLast() }  // the workspace
     let name = parts.joined(separator: " - ").trimmingCharacters(in: .whitespaces)
     return name.isEmpty ? "Slack huddle" : name
+}
+
+/// One huddle tile as read: its description ("View profile of Ada Lovelace",
+/// « Consulter le profil de Ada Lovelace ») and the texts inside it, whose
+/// first is the name shown on the tile. Your own tile shows no name.
+struct SlackTile {
+    let description: String
+    let texts: [String]
+}
+
+/// The names on a huddle's tiles, in order, each once (the gallery renders
+/// some tiles twice). A tile without a visible name, your own, is named from
+/// its description minus the wording every tile shares, learnt from the
+/// tiles that do show a name — so no language's phrasing is built in.
+func slackRosterNames(_ tiles: [SlackTile]) -> [String] {
+    let prefix = tiles.lazy.compactMap { tile -> String? in
+        guard let name = tile.texts.first, tile.description.hasSuffix(name),
+              tile.description.count > name.count else { return nil }
+        return String(tile.description.dropLast(name.count))
+    }.first
+    var seen = Set<String>()
+    var names: [String] = []
+    for tile in tiles {
+        var name = tile.texts.first ?? ""
+        if name.isEmpty, let prefix, tile.description.hasPrefix(prefix) {
+            name = String(tile.description.dropFirst(prefix.count))
+        }
+        name = name.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, seen.insert(name).inserted else { continue }
+        names.append(name)
+    }
+    return names
+}
+
+/// Who is in the huddle: every tile in the huddle window, gallery or the
+/// strip beside a screen share. Read only, nothing pressed. Slack pages the
+/// gallery (15 tiles a page) and offers no head count in the huddle window,
+/// so the list is confirmed only when it fits on one page.
+func captureSlackRoster(pid: pid_t, deadline: Date? = nil) -> RosterOutcome {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 5.0)
+    let windows = axWindows(app)
+    let titles = windows.map { axString($0, kAXTitleAttribute) }
+    let leave = { (e: AXUIElement) in
+        axString(e, kAXRoleAttribute) == kAXButtonRole
+            && isSlackLeaveButton(description: axDescription(e), classes: axClasses(e))
+    }
+    guard let window = slackHuddleCandidates(titles: titles).map({ windows[$0] })
+        .first(where: { findElement(from: $0, where: leave) != nil })
+    else { return .failed("no Slack huddle is running") }
+    let cells = findElements(from: window, limit: 400) { axClasses($0).contains("p-huddle_peer_tile") }
+    let names = slackRosterNames(cells.map {
+        SlackTile(description: axDescription($0), texts: axStaticTexts($0))
+    })
+    guard !names.isEmpty else { return .failed("the huddle shows no participant tiles") }
+    let paged = findElement(from: window, where: {
+        axClasses($0).contains("p-huddle_people_grid_view__next_button")
+    }) != nil
+    let people = names.map { RosterPerson(name: $0, key: $0) }
+    return .captured(RosterSnapshot(people: people, expected: paged ? nil : people.count))
+}
+
+/// The huddle ⋮ menu's "Show captions" entry, which opens a submenu.
+/// Only the French label has been seen; the English one is a guess.
+/// Which of the ⋮ → Show captions submenu's two options draws the overlay
+/// and which opens the side panel, from their AX titles, or nil when the
+/// titles are not ones known here. The titles say what each option does,
+/// while French Slack's visible labels have it the wrong way round
+/// (2026-11-25): « À côté de la vidéo » draws the overlay and « Dans la
+/// vidéo » opens the panel. Slack's French strings also carry a suffix,
+/// "(s’ouvre dans une nouvelle fenêtre)", so titles are matched by prefix.
+func slackCaptionOptionOrder(_ titles: [String]) -> (overlay: Int, panel: Int)? {
+    let overlayTitles = ["Sous-titres fermés"]
+    let panelTitles = ["Côte à côte"]
+    func index(of known: [String]) -> Int? {
+        let found = titles.indices.filter { index in known.contains { titles[index].hasPrefix($0) } }
+        return found.count == 1 ? found[0] : nil
+    }
+    guard titles.count == 2, let overlay = index(of: overlayTitles), let panel = index(of: panelTitles),
+          overlay != panel else { return nil }
+    return (overlay, panel)
+}
+
+func isSlackCaptionsMenuItem(_ title: String) -> Bool {
+    let label = title.lowercased()
+    return label.contains("sous-titres") || label.contains("caption")
+}
+
+/// The huddle's Leave button: "Leave Huddle", « Quitter l’appel d’équipe » in
+/// French (typographic apostrophes). Its CSS-module class, "leaveButton__<hash>",
+/// names it in any language, as long as Slack keeps that class name.
+///
+/// The main window has a Leave button too, in the huddle's channel header
+/// (class p-huddle_channel_header_button__leave_button). It is not the
+/// huddle window's: the main window is not always marked « [principal] »,
+/// and taking it for the huddle meant reading captions where there are none
+/// while the real huddle window was out of view (2026-11-25).
+func isSlackLeaveButton(description: String, classes: [String]) -> Bool {
+    if classes.contains(where: { $0.hasPrefix("p-huddle_channel_header_button") }) { return false }
+    let label = description.replacingOccurrences(of: "\u{2019}", with: "'")
+    return ["Leave Huddle", "Quitter l'appel d'équipe"].contains(label)
+        || classes.contains { $0.hasPrefix("leaveButton__") }
 }
 
 // Slack is Electron: its tree starts switched off until woken, and its
@@ -3160,7 +3539,13 @@ final class SlackApp: MeetingApp {
     // that captions were switched off.
     var captionsSurfaceIsTransient: Bool { true }
 
-    private let leaveDescription = "Leave Huddle"
+    // The tiles name everyone on screen, read without pressing anything.
+    let supportsRosterSnapshot = true
+    let rosterSnapshotIsQuiet = true
+    func captureRoster(pid: pid_t, deadline: Date?) -> RosterOutcome {
+        captureSlackRoster(pid: pid, deadline: deadline)
+    }
+
     private let overlayClass = "p-huddle_closed_captions"
     private let overlayEventClass = "p-huddle_closed_caption_event__wrapper"
     private let settledMarker = "fade_out"
@@ -3174,6 +3559,32 @@ final class SlackApp: MeetingApp {
     /// the huddle's whole conversation (see SegmentHistory) — hashing the text
     /// would collapse a repeated phrase into one utterance.
     private var history = SegmentHistory()
+    /// Overlay positions below this were read back from the Captions panel
+    /// at join and are already written: the overlay comes up showing the
+    /// same last few lines, and they must not land a second time.
+    private var recoveredUpTo = 0
+    private var lastRecovered: SegmentKey?
+    /// The overlay's line still being spoken, last seen: it is written but
+    /// not in `history`, and a catch-up must know it was recorded.
+    private var lastLive: SegmentKey?
+    /// The next history read only fills in what was missed out of view.
+    private var catchingUp = false
+    /// Not before this: Slack transcribes a few seconds behind speech, so the
+    /// last lines said out of view reach the panel after the window is back.
+    private var catchUpNotBefore = Date.distantPast
+    /// Whether the side panel's captions were checked to be on, which the
+    /// overlay being up says nothing about. Tries are spaced and capped.
+    private var panelEnsured = false
+    private var panelTries = 0
+    private var nextPanelTry = Date.distantPast
+    /// Whether the huddle language was checked against Slack's interface
+    /// language. Tries are spaced and capped like the panel's.
+    /// The language dialog's radio title to switch huddles to, from
+    /// --slack-caption-language. Nil leaves the language alone.
+    var captionLanguage: String?
+    private var languageChecked = false
+    private var languageTries = 0
+    private var nextLanguageTry = Date.distantPast
 
     /// The Leave button only exists while a huddle is up, so it — not the
     /// window title — is what identifies the huddle window. Titles proved
@@ -3193,10 +3604,16 @@ final class SlackApp: MeetingApp {
     /// huddle costs one subtree walk per poll rather than one per window.
     private var cachedHuddleWindow: AXUIElement?
 
+    /// Not the one in the main window's bottom bar either, which Slack shows
+    /// while the huddle window is elsewhere, beside « Amener l'appel d'équipe
+    /// au premier plan » (class openHuddleWindow…).
     private func leaveButton(in window: AXUIElement) -> AXUIElement? {
         findElement(from: window) {
             axString($0, kAXRoleAttribute) == kAXButtonRole
-                && axDescription($0) == leaveDescription
+                && isSlackLeaveButton(description: axDescription($0), classes: axClasses($0))
+                && !(axParent($0).map(axChildren) ?? []).contains { sibling in
+                    axClasses(sibling).contains { $0.hasPrefix("openHuddleWindow") }
+                }
         }
     }
 
@@ -3219,12 +3636,6 @@ final class SlackApp: MeetingApp {
             return windows[index]
         }
         return nil
-    }
-
-    private func captionsTab(_ app: AXUIElement) -> AXUIElement? {
-        findElement(from: app) {
-            axDomID($0) == "captions" && axString($0, kAXRoleAttribute) == "AXRadioButton"
-        }
     }
 
     /// Captions surface both in the side flexpane's captions tab and as an
@@ -3301,10 +3712,18 @@ final class SlackApp: MeetingApp {
         // loses nothing when that happens.
         let base = history.absorb(settled.map { SegmentKey(speaker: $0.speaker, text: $0.text) })
         reportUnaligned(history, app: displayName)
-        var entries = settled.enumerated().map {
-            CaptionEntry(id: "seg:\(base + $0.offset)", speaker: $0.element.speaker, text: $0.element.text)
+        var entries = settled.enumerated().compactMap { offset, event -> CaptionEntry? in
+            guard base + offset >= recoveredUpTo else { return nil }
+            return CaptionEntry(id: "seg:\(base + offset)", speaker: event.speaker, text: event.text)
+        }
+        // Until the overlay moves past what was recovered, a live line equal
+        // to the last recovered one is that line, not a new one.
+        if let recovered = lastRecovered, base + settled.count <= recoveredUpTo,
+           let current = live, SegmentKey(speaker: current.speaker, text: current.text) == recovered {
+            live = nil
         }
         if let live {
+            lastLive = SegmentKey(speaker: live.speaker, text: live.text)
             previousLiveText = live.text
             // Last, so the recorder treats it as the line still being spoken
             // and leaves it out of idle finalization.
@@ -3317,6 +3736,16 @@ final class SlackApp: MeetingApp {
         liveSequence = 0
         previousLiveText = ""
         history.reset()
+        recoveredUpTo = 0
+        lastRecovered = nil
+        lastLive = nil
+        catchingUp = false
+        panelEnsured = false
+        panelTries = 0
+        nextPanelTry = .distantPast
+        languageChecked = false
+        languageTries = 0
+        nextLanguageTry = .distantPast
         historyPhase = .toTop
         historyPages = []
         historyStill = 0
@@ -3335,16 +3764,149 @@ final class SlackApp: MeetingApp {
 
     private enum HistoryPhase { case toTop, collect }
     private var historyPhase = HistoryPhase.toTop
-    private var historyPages: [[SegmentKey]] = []
+    private var historyPages: [[(index: Int?, key: SegmentKey)]] = []
     /// Polls in a row on which the list did not move; three means an end.
     private var historyStill = 0
-    private var historyMarker: SegmentKey?
+    private var historyMarker: String?
     private var historyPressedTab = false
     private var historyLocateTries = 0
     private let virtualListClass = "c-virtual_list__scroll_container"
     private let virtualItemClass = "c-virtual_list__item"
 
+    /// Captions are only turned on when none are showing, so with the
+    /// overlay already up the side panel could stay off, and with it the
+    /// transcript the catch-up reads. Check it once per huddle, quietly when
+    /// the panel's list is already there.
+    func maintainSurfaces(_ app: AXUIElement, pid: pid_t, now: Date,
+                          popOutCaptions: Bool, popOutChat: Bool, popOutShare: Bool) {
+        ensurePanel(app, pid: pid, now: now)
+        ensureLanguage(app, pid: pid, now: now)
+    }
+
+    private func ensurePanel(_ app: AXUIElement, pid: pid_t, now: Date) {
+        guard !panelEnsured, panelTries < 3, now >= nextPanelTry,
+              let window = huddleWindow(app) else { return }
+        if captionsPanelList(window) != nil { panelEnsured = true; return }
+        // A Captions tab in the side panel means captions are already on:
+        // selecting it is enough, without opening the ⋮ menu over the huddle.
+        if let tab = findElement(from: window, where: isCaptionsTab) {
+            panelEnsured = true
+            historyPressedTab = true
+            AXUIElementPerformAction(tab, kAXPressAction as CFString)
+            status("selected Slack's Captions tab, already in the side panel")
+            return
+        }
+        panelTries += 1
+        nextPanelTry = now.addingTimeInterval(20)
+        if showCaptionsOverlay(window, pid: pid) != .unreachable { panelEnsured = true }
+    }
+
+    /// With Slack in French, huddles still start captioned in English, which
+    /// writes French speech as English nonsense. Switch the huddle to French
+    /// from the Captions panel header: its link opens a dialog of radio
+    /// buttons and a Continuer button. The language is the huddle's, so this
+    /// changes it for everyone in it, as Slack's own toast says.
+    private func ensureLanguage(_ app: AXUIElement, pid: pid_t, now: Date) {
+        guard captionLanguage != nil, !languageChecked, languageTries < 2, now >= nextLanguageTry,
+              let window = huddleWindow(app), let list = captionsPanelList(window),
+              let header = findElement(from: list, where: {
+                  axClasses($0).contains("p-huddle_event_log__header_text")
+              }) else { return }
+        let said = axStaticTexts(header).first ?? ""
+        guard let target = slackCaptionLanguageSwitch(header: said, want: captionLanguage) else {
+            languageChecked = true
+            return
+        }
+        languageTries += 1
+        nextLanguageTry = now.addingTimeInterval(20)
+        func escape() {
+            let source = CGEventSource(stateID: .privateState)
+            CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: true)?.postToPid(pid)
+            CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: false)?.postToPid(pid)
+        }
+        guard let link = findElement(from: header, where: { axString($0, kAXRoleAttribute) == "AXButton" }),
+              AXUIElementPerformAction(link, kAXPressAction as CFString) == .success else {
+            status("Slack huddle language: no link to change it in the Captions panel; will try again")
+            return
+        }
+        usleep(1_000_000)
+        guard let dialog = findElement(from: window, where: { axClasses($0).contains("c-sk-modal") }),
+              let radio = findElement(from: dialog, where: {
+                  axString($0, kAXRoleAttribute) == "AXRadioButton" && axString($0, kAXTitleAttribute) == target
+              }) else {
+            escape()
+            status("Slack huddle language: no \(target) in the language dialog; closed it")
+            return
+        }
+        AXUIElementPerformAction(radio, kAXPressAction as CFString)
+        usleep(400_000)
+        guard let proceed = findElement(from: dialog, where: {
+                  axString($0, kAXRoleAttribute) == "AXButton" && axString($0, kAXTitleAttribute) == "Continuer"
+              }), !axClasses(proceed).contains("c-button--disabled") else {
+            escape()
+            status("Slack huddle language: choosing \(target) did not enable Continuer; closed the dialog")
+            return
+        }
+        AXUIElementPerformAction(proceed, kAXPressAction as CFString)
+        let from = said.replacingOccurrences(of: "Les sous-titres seront générés dans ", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        status("Slack huddle language: switched captions from \(from) to \(target)")
+    }
+
+    func meetingOutOfView(pid: pid_t, title: String) -> Bool {
+        // A huddle window the tree can see, with no Leave button in it, is a
+        // huddle that ended, not one out of view.
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 2.0)
+        if axWindows(app).contains(where: { slackHuddleTitle(axString($0, kAXTitleAttribute)) == title
+                                             && !axString($0, kAXTitleAttribute).contains("[") }) {
+            return false
+        }
+        let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        let windows = list.filter {
+            ($0[kCGWindowOwnerPID as String] as? pid_t) == pid && ($0[kCGWindowLayer as String] as? Int) == 0
+        }.map {
+            (name: ($0[kCGWindowName as String] as? String) ?? "",
+             onScreen: ($0[kCGWindowIsOnscreen as String] as? Bool) ?? false)
+        }
+        return slackHuddleOutOfView(windows: windows, title: title)
+    }
+
+    /// A minimised huddle window stays in the tree with its Leave button,
+    /// but its captions freeze: on 2026-11-26 the overlay went silent for
+    /// the 86 seconds the window sat in the Dock.
+    func meetingMinimized(_ app: AXUIElement) -> Bool {
+        guard let window = huddleWindow(app) else { return false }
+        return (axAttribute(window, kAXMinimizedAttribute) as? NSNumber)?.boolValue == true
+    }
+
+    func beginCaptionCatchUp() {
+        panelEnsured = false
+        panelTries = 0
+        // Let the tree settle after the window comes back before trusting
+        // what the menu says is checked.
+        nextPanelTry = Date().addingTimeInterval(5)
+        catchingUp = true
+        catchUpNotBefore = Date().addingTimeInterval(6)
+        historyPhase = .toTop
+        historyPages = []
+        historyStill = 0
+        historyMarker = nil
+        historyPressedTab = false
+        historyLocateTries = 0
+    }
+
+    /// Neither the Captions list nor the overlay is showing. The overlay
+    /// also hides during silences, so this can wait a little longer than
+    /// needed, never less.
+    func captionHistoryWaiting(_ app: AXUIElement) -> Bool {
+        guard let window = huddleWindow(app) else { return false }
+        return captionsPanelList(window) == nil
+            && findElement(from: window, where: { axClasses($0).contains(self.overlayClass) }) == nil
+    }
+
     func captionHistoryStep(_ app: AXUIElement) -> [SegmentKey]? {
+        if catchingUp && Date() < catchUpNotBefore { return nil }
         guard let window = huddleWindow(app) else { return nil }
         guard let list = captionsPanelList(window) else {
             // Switching tabs is normally the user's business, but reading the
@@ -3361,7 +3923,7 @@ final class SlackApp: MeetingApp {
         let rows = panelRows(list)
         switch historyPhase {
         case .toTop:
-            if settled(on: rows.first?.key) || rows.isEmpty {
+            if settled(on: rows.first.map(edgeMarker)) || rows.isEmpty {
                 historyPhase = .collect
                 historyStill = 0
                 historyMarker = nil
@@ -3370,10 +3932,26 @@ final class SlackApp: MeetingApp {
             scroll(toward: rows.first?.element, in: list, up: true)
             return nil
         case .collect:
-            historyPages.append(rows.map(\.key))
-            if settled(on: rows.last?.key) || rows.isEmpty {
-                let merged = mergeCaptionPages(historyPages)
+            historyPages.append(rows.map { (index: $0.index, key: $0.key) })
+            if settled(on: rows.last.map(edgeMarker)) || rows.isEmpty {
+                var merged = mergeNumberedCaptionPages(historyPages)
                 status("Slack caption history: read \(merged.count) row(s) over \(historyPages.count) page(s)")
+                if catchingUp {
+                    catchingUp = false
+                    let recorded = history.recent(10) + (lastLive.map { [$0] } ?? [])
+                    if let missed = slackRowsAfter(merged, recorded: recorded) {
+                        merged = missed
+                    } else {
+                        status("Slack caption catch-up: none of the last lines recorded is in the Captions panel; nothing recovered")
+                        merged = []
+                    }
+                }
+                // Number the overlay on from the recovered lines, so it
+                // recognises the ones it shows again when it comes up.
+                if !merged.isEmpty {
+                    recoveredUpTo = history.absorb(merged) + merged.count
+                    lastRecovered = merged.last
+                }
                 return merged
             }
             scroll(toward: rows.last?.element, in: list, up: false)
@@ -3381,8 +3959,14 @@ final class SlackApp: MeetingApp {
         }
     }
 
+    /// The edge row by its list number, so a last row still growing as
+    /// someone speaks does not keep the read from ever settling.
+    private func edgeMarker(_ row: (element: AXUIElement, key: SegmentKey, index: Int?)) -> String {
+        row.index.map(String.init) ?? "\(row.key.speaker)\u{1F}\(row.key.text)"
+    }
+
     /// True once the list's edge row has held still for three polls.
-    private func settled(on edge: SegmentKey?) -> Bool {
+    private func settled(on edge: String?) -> Bool {
         if edge == historyMarker { historyStill += 1 } else { historyStill = 0; historyMarker = edge }
         return historyStill >= 3
     }
@@ -3409,7 +3993,7 @@ final class SlackApp: MeetingApp {
         return nil
     }
 
-    private func panelRows(_ list: AXUIElement) -> [(element: AXUIElement, key: SegmentKey)] {
+    private func panelRows(_ list: AXUIElement) -> [(element: AXUIElement, key: SegmentKey, index: Int?)] {
         var items: [AXUIElement] = []
         func collect(_ element: AXUIElement, depth: Int) {
             guard depth < 12 else { return }
@@ -3421,7 +4005,9 @@ final class SlackApp: MeetingApp {
         }
         collect(list, depth: 0)
         if items.isEmpty { items = axChildren(list) }
-        return items.compactMap { item in slackPanelRow(axStaticTexts(item)).map { (item, $0) } }
+        return items.compactMap { item in
+            slackPanelRow(axStaticTexts(item)).map { (item, $0, Int(axDomID(item))) }
+        }
     }
 
     /// Bring the edge row into view, which makes the virtual list render the
@@ -3453,19 +4039,184 @@ final class SlackApp: MeetingApp {
         captionsContainer(app) != nil
     }
 
-    /// The control is a tab, not a toggle: selecting it starts captions and
-    /// selecting it again is a no-op. But switching tabs is the user's
-    /// business, so only reach for it when captions are nowhere to be found.
-    /// If the overlay is up, captions are already running and whatever tab
-    /// they are reading is left alone.
+    /// Turn on both caption views from the huddle's ⋮ menu → Show captions:
+    /// the overlay, which is what is read live, and the side panel, whose
+    /// Captions tab keeps the whole huddle for the history and catch-up reads.
+    ///
+    /// The submenu's two options are told apart by their AX titles (see
+    /// slackCaptionOptionOrder), not their visible labels, which French Slack
+    /// has the wrong way round. Titles not known here fall back to position:
+    /// the overlay first, then the side panel, as Slack has always listed them.
+    ///
+    /// Slack opens a submenu on hover only (AXPress and AXShowMenu on its item
+    /// do nothing), but its menus follow the keyboard, and keys posted to the
+    /// process reach them even with Slack in the background. So the menu
+    /// button is pressed, then ↓ to the captions item and → into its submenu.
+    /// The option is then pressed through AX, with ↩ only as a guarded
+    /// fallback (see choose). An option already checked is left alone, since
+    /// choosing it again would switch it off. Anything unexpected closes the
+    /// menus and gives up.
+    private func showCaptionsOverlay(_ window: AXUIElement, pid: pid_t) -> CaptionRequest {
+        // The ⋮ button: the last menu button in the toolbar that holds Leave,
+        // other than the participants list and the arrows beside the mic,
+        // camera and stickers. Slack nests it one level down with more people
+        // in the huddle, so it is searched for rather than taken as a sibling.
+        guard let leave = leaveButton(in: window), let bar = axParent(leave),
+              let more = findElements(from: bar, limit: 20, where: {
+                  axString($0, kAXRoleAttribute) == "AXPopUpButton"
+                      && !axClasses($0).contains { $0.hasPrefix("participantsMenuButton__") || $0.hasPrefix("segmentedButtonPopover__") }
+              }).last
+        else {
+            status("Slack ⋮ menu: no menu button beside Leave; will try again")
+            return .unreachable
+        }
+        func key(_ code: CGKeyCode) {
+            let source = CGEventSource(stateID: .privateState)
+            CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)?.postToPid(pid)
+            CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)?.postToPid(pid)
+            usleep(200_000)
+        }
+        func menus() -> [AXUIElement] {
+            findElements(from: window, limit: 4) { axClasses($0).contains("c-menu__items") }
+        }
+        func items(_ menu: AXUIElement) -> [AXUIElement] {
+            axChildren(menu).filter { axString($0, kAXRoleAttribute) == "AXMenuItem" }
+        }
+        func highlighted(_ menu: AXUIElement) -> Int? {
+            items(menu).firstIndex { axClasses($0).contains("c-menu_item__button--highlighted") }
+        }
+        /// ↓ until `target` is highlighted, or give up after a lap.
+        func moveDown(in menu: AXUIElement, to target: Int) -> Bool {
+            for _ in 0...items(menu).count + 1 {
+                if highlighted(menu) == target { return true }
+                key(125)
+            }
+            return highlighted(menu) == target
+        }
+        func waitForMenus(_ count: Int) -> [AXUIElement]? {
+            for _ in 0..<10 {
+                let found = menus()
+                if found.count >= count { return found }
+                usleep(100_000)
+            }
+            return nil
+        }
+        func close() {
+            for _ in 0..<3 where !menus().isEmpty { key(53) }
+        }
+
+        /// The options' order, from their titles when known.
+        var order = (overlay: 0, panel: 1)
+        var orderLogged = false
+        /// Open ⋮ → Show captions and return its submenu's two options.
+        func openSubmenu() -> (overlay: AXUIElement, panel: AXUIElement)? {
+            guard menus().isEmpty,
+                  AXUIElementPerformAction(more, kAXPressAction as CFString) == .success,
+                  let top = waitForMenus(1)?.first,
+                  let entry = items(top).firstIndex(where: {
+                      axClasses($0).contains("c-menu_item__button--with_submenu")
+                          && isSlackCaptionsMenuItem(axString($0, kAXTitleAttribute))
+                  }),
+                  moveDown(in: top, to: entry)
+            else { close(); return nil }
+            key(124)
+            guard let open = waitForMenus(2),
+                  let sub = open.first(where: { !CFEqual($0, top) }),
+                  items(sub).count == 2
+            else { close(); return nil }
+            let titles = items(sub).map { axString($0, kAXTitleAttribute) }
+            if let known = slackCaptionOptionOrder(titles) {
+                order = known
+            } else if !orderLogged {
+                orderLogged = true
+                status("Slack ⋮ menu: caption options \(titles) not known by title; taking them by position")
+            }
+            return (items(sub)[order.overlay], items(sub)[order.panel])
+        }
+        /// Either sign of a check: the class, or the checkmark drawn in it.
+        func checked(_ item: AXUIElement) -> Bool {
+            axClasses(item).contains("c-menu_item__button--checked")
+                || axChildren(item).contains { axClasses($0).contains("c-menu_item__checkmark") }
+        }
+        /// The submenu's options as they read once Slack has drawn their
+        /// checks. Read the instant it opens, both came out unchecked with
+        /// the overlay on (2026-11-25, seen on a screen recording), so it is
+        /// read twice, a moment apart, and an option counts as off only if
+        /// both reads say so: choosing an option that is on switches it off.
+        func settledOff() -> (overlay: Bool, panel: Bool)? {
+            usleep(400_000)
+            guard let first = menus().last.map(items), first.count == 2 else { return nil }
+            usleep(400_000)
+            guard let second = menus().last.map(items), second.count == 2 else { return nil }
+            return (!checked(first[order.overlay]) && !checked(second[order.overlay]),
+                    !checked(first[order.panel]) && !checked(second[order.panel]))
+        }
+        // Captions on screen mean the overlay is on, whatever the menu says.
+        let overlayShowing = findElement(from: window) { axClasses($0).contains(self.overlayClass) } != nil
+        func describe(_ off: (overlay: Bool, panel: Bool)) -> String {
+            "overlay \(off.overlay ? "off" : "on"), side panel \(off.panel ? "off" : "on")"
+        }
+
+        // One opening reads the state and chooses the first option that is
+        // off there and then. Choosing closes the menu, so it is opened again
+        // only when the first read found both options off.
+        guard openSubmenu() != nil, let off = settledOff() else {
+            close()
+            status("Slack ⋮ menu: could not reach Show captions; will try again")
+            return .unreachable
+        }
+        let seen = describe(off)
+        /// Choose the submenu option at `index` with AXPress, judged by its
+        /// effect: the menus close, as they do on a click. Return is only a
+        /// fallback, sent while the submenu is still open with the option
+        /// highlighted, read again just before: a Return that lands after the
+        /// menus have closed goes to whatever has focus in Slack, and could
+        /// send a draft message.
+        func choose(_ index: Int) -> String? {
+            guard let sub = menus().last, items(sub).count == 2 else { return nil }
+            AXUIElementPerformAction(items(sub)[index], kAXPressAction as CFString)
+            for _ in 0..<8 {
+                if menus().isEmpty { return "pressed" }
+                usleep(100_000)
+            }
+            guard let still = menus().last, items(still).count == 2, moveDown(in: still, to: index),
+                  let open = menus().last, items(open).count == 2, highlighted(open) == index
+            else { return nil }
+            key(36)
+            return "Return"
+        }
+        // The options to turn on, overlay first: true is the overlay.
+        let plan = [true, false].filter { $0 ? off.overlay && !overlayShowing : off.panel }
+        var turnedOn: [String] = []
+        for (step, overlay) in plan.enumerated() {
+            if step > 0 {
+                // Read again before choosing: choosing an option that is on
+                // switches it off.
+                guard openSubmenu() != nil, let now = settledOff(), overlay ? now.overlay : now.panel
+                else { close(); break }
+            }
+            guard let how = choose(overlay ? order.overlay : order.panel) else { close(); break }
+            turnedOn.append("\(overlay ? "overlay" : "side panel") (\(how))")
+            usleep(500_000)
+            close()
+            // Give the menus time to go, or the next opening finds them.
+            for _ in 0..<10 where !menus().isEmpty { usleep(100_000) }
+        }
+        if plan.isEmpty { close() }
+        guard !turnedOn.isEmpty else { return .alreadyOn }
+        status("Slack ⋮ menu: read \(seen); turned on \(turnedOn.joined(separator: " and "))")
+        return .pressed
+    }
+
+    /// Only the overlay is worth turning on, since it is what gets read: the
+    /// side panel's Captions tab, which this used to select, fills the panel
+    /// and leaves the overlay off (2026-11-25), and it took the user's tab.
     func requestCaptions(pid: pid_t) -> CaptionRequest {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 5.0)
         if captionsContainer(app) != nil { return .alreadyOn }
-        guard let tab = captionsTab(app) else { return .unreachable }
-        guard AXUIElementPerformAction(tab, kAXPressAction as CFString) == .success
-        else { return .unreachable }
-        return .pressed
+        guard let window = huddleWindow(app) else { return .unreachable }
+        return showCaptionsOverlay(window, pid: pid)
     }
 }
 
@@ -4590,6 +5341,12 @@ final class Session {
     private let rosterInbox = RosterInbox()
     private var rosterRunning = false
     private var rosterDone = false
+    /// With --skip-empty-meetings, a roster read before anything else was
+    /// recorded. It waits here so a meeting with no transcript (captions
+    /// never turned on) leaves no file; the first real event writes it ahead
+    /// of itself. Without the flag the roster is written at once: it is
+    /// sometimes the only record of who attended.
+    var heldRoster: (snapshot: RosterSnapshot, at: Date)?
     /// An explicit re-read request waiting for its lull. Set by consuming
     /// the roster-now file; cleared when its snapshot lands (or its hunt
     /// expires, or its attempts run out).
@@ -4772,6 +5529,10 @@ final class Session {
             heldCaptions.append((speaker, body, date, extra))
             return
         }
+        if let held = heldRoster {
+            heldRoster = nil
+            writeRoster(held.snapshot, at: held.at, flushing: true)
+        }
         guard pendingWrites.isEmpty else {
             pendingWrites.append(.event(
                 kind: kind, speaker: speaker, body: body, at: date, extra: extra))
@@ -4887,6 +5648,12 @@ final class Session {
     /// because the app may switch tabs or scroll; losing the lock just means
     /// trying again next poll.
     private func advanceHistory(app: AXUIElement, now: Date) {
+        // Captions not on yet: nothing to read, and the budget starts once
+        // they are, so the lines said before we joined are still recovered.
+        if meetingApp.captionHistoryWaiting(app) {
+            historyDeadline = clock.now().addingTimeInterval(Session.historyBudgetSeconds)
+            return
+        }
         var history: [SegmentKey]?
         if UIAutomation.tryEnter() {
             history = meetingApp.captionHistoryStep(app)
@@ -4906,14 +5673,20 @@ final class Session {
         let live = heldCaptions.map { SegmentKey(speaker: $0.speaker, text: $0.body) }
             + captionOrder.compactMap { activeCaptions[$0] }.map { SegmentKey(speaker: $0.speaker, text: $0.text) }
         let kept = trimCaptionHistory(history, against: live)
+        // Spoken before we joined, or while the window was out of view, at
+        // times the panel does not show: stamp them with the join or the
+        // return, and say so in the jsonl.
+        let caughtUp = catchingUp
+        catchingUp = false
         if !kept.isEmpty {
-            status("recovered \(kept.count) caption line(s) spoken before joining")
+            status(caughtUp
+                ? "recovered \(kept.count) caption line(s) spoken while the call window was out of view"
+                : "recovered \(kept.count) caption line(s) spoken before joining")
         }
-        // Spoken before we joined, at times the panel does not show: stamp
-        // them with the join, and say so in the jsonl.
+        let stamp = caughtUp ? clock.now() : timelineStart
+        let extra: [String: Any] = caughtUp ? ["history": true, "caught_up": true] : ["history": true]
         for line in kept {
-            emit(kind: "caption", speaker: line.speaker, body: line.text,
-                 at: timelineStart, extra: ["history": true])
+            emit(kind: "caption", speaker: line.speaker, body: line.text, at: stamp, extra: extra)
         }
         let held = heldCaptions
         heldCaptions = []
@@ -5023,7 +5796,14 @@ final class Session {
     /// Write the roster as one event: a `people` line in the transcript and a
     /// `people` record in the jsonl carrying the names as a list, so it can be
     /// read by machine without parsing the sentence.
-    private func writeRoster(_ snapshot: RosterSnapshot, at date: Date) {
+    func writeRoster(_ snapshot: RosterSnapshot, at date: Date, flushing: Bool = false) {
+        guard flushing || !options.skipEmptyMeetings || recorder != nil || !pendingWrites.isEmpty else {
+            heldRoster = (snapshot, date)
+            if !options.quiet {
+                status("read the participant list (\(snapshot.headline)); it is recorded with the first caption")
+            }
+            return
+        }
         let names = snapshot.people.map(\.name)
         var extra: [String: Any] = [
             "people": names,
@@ -5116,6 +5896,50 @@ final class Session {
     /// If not, the app accepted the press and ignored it (Meet did, twice, at
     /// the start of a call on 2026-10-22), so say so and press again later.
     /// Internal so tests can drive it with a scripted app.
+    /// The meeting window is out of view (another Space, minimised): nothing
+    /// can be read until it is back, but the meeting goes on.
+    private(set) var outOfView = false
+    /// The history read under way is a catch-up after the window came back.
+    private var catchingUp = false
+
+    func wentOutOfView() {
+        guard !outOfView else { return }
+        outOfView = true
+        if !options.quiet {
+            status("\(meetingApp.displayName) call window is out of view (full screen on another Space, or minimised); pausing until it is back")
+        }
+    }
+
+    /// Back in view: read what was said meanwhile from the app's own
+    /// transcript, holding live captions until it is in, as at join.
+    func backInView() {
+        guard outOfView else { return }
+        outOfView = false
+        captionsContainer = nil
+        if !options.quiet {
+            status("\(meetingApp.displayName) call window is back; catching up on what was said meanwhile")
+        }
+        guard options.captureCaptions, !historyPending else { return }
+        meetingApp.beginCaptionCatchUp()
+        catchingUp = true
+        historyPending = true
+        historyDeadline = clock.now().addingTimeInterval(Session.historyBudgetSeconds)
+    }
+
+    /// The meeting was left and rejoined within one session: captions seen
+    /// before prove nothing about now, so check them again from scratch.
+    func meetingRejoined() {
+        sawCaptions = false
+        captionAttempts = 0
+        captionPressCheckAt = nil
+        nextCaptionCheck = .distantPast
+        warnedCaptionsUnreachable = false
+        captionsContainer = nil
+        if !options.quiet {
+            status("rejoined \"\(title)\" in \(meetingApp.displayName); checking captions again")
+        }
+    }
+
     func ensureCaptionsOn(app: AXUIElement, pid: pid_t, now: Date) {
         let name = meetingApp.displayName
         if meetingApp.captionsPanelOpen(app) {
@@ -5360,7 +6184,7 @@ final class Session {
                 continue
             }
             guard !seenChatIDs.contains(message.id) else { continue }
-            let sent = Double(message.id).map { Date(timeIntervalSince1970: $0 / 1000) } ?? now
+            let sent = chatSentDate(id: message.id, startedAt: startedAt, now: now)
             // Identity commits immediately: the AX list is virtualized and the
             // message can vanish at any moment. If writes are broken, emit
             // queues it onto the ordered backlog instead of losing it.
@@ -5369,7 +6193,7 @@ final class Session {
                 kind: "chat",
                 speaker: message.author,
                 body: message.text,
-                at: sent > startedAt ? sent : now,
+                at: sent,
                 extra: ["message_id": message.id]
             )
         }
@@ -6273,6 +7097,9 @@ func peopleSnapshot(app: MeetingApp, pid: pid_t, json: Bool, stateDirectory: Str
 }
 
 let options = parseOptions()
+for case let slack as SlackApp in supportedApps {
+    slack.captionLanguage = options.slackCaptionLanguage.flatMap { slackCaptionLanguages[$0] }
+}
 
 if options.subcommand == "people-snapshot" {
     guard AXIsProcessTrusted() else {
@@ -6419,6 +7246,8 @@ func startSlides(_ attached: Attachment, title: String, session: Session) {
 }
 var waker = TreeWaker(quiet: options.quiet)
 var leaveMissingSince: Date?
+/// The Leave button last seen, to notice the meeting UI being rebuilt.
+var lastAnchor: AXUIElement?
 var treeUnreadableSince: Date?
 
 if options.once {
@@ -6457,142 +7286,167 @@ var lastWaitingApps: [String] = []
 var lastProcessWarning = Date.distantPast
 
 while !stopRequested {
-    let now = Date()
+    // A command-line loop has no run loop to drain autoreleased objects, so
+    // every NSRunningApplication, bridged string and window list a pass
+    // creates would stay forever: measured at 2.2 GB after a week. A pool
+    // per pass frees them.
+    autoreleasepool {
+        let now = Date()
 
-    // Scanning trees is expensive, and pointless several times a second:
-    // joining and leaving are not that urgent.
-    if !options.once && now.timeIntervalSince(lastMeetingCheck) >= 2 {
-        lastMeetingCheck = now
+        // Scanning trees is expensive, and pointless several times a second:
+        // joining and leaving are not that urgent.
+        if !options.once && now.timeIntervalSince(lastMeetingCheck) >= 2 {
+            lastMeetingCheck = now
 
-        if session == nil {
-            // Look for a call in any supported app, re-resolving pids as apps
-            // are quit and reopened.
-            let candidates = runningApps()
-            // Drop wake bookkeeping for pids that no longer exist so app
-            // restarts start fresh. LOAD-BEARING: the attached session's pid
-            // rides along unconditionally — a pid lookup can miss it transiently, and
-            // pruning its entry mid-hollow-period would reset the attempt
-            // counts the "hollow for Ns" warnings count on.
-            let alive = Set(candidates.map(\.pid)).union(attachment.map { [$0.pid] } ?? [])
-            waker.prune(alive: alive)
-            var unreadable: [String] = []
-            var waiting: [String] = []
-            for candidate in candidates {
-                guard waker.ensureReadable(candidate, now: now) else {
-                    unreadable.append(candidate.meetingApp.displayName)
-                    continue
-                }
-                guard let anchor = candidate.meetingApp.meetingAnchor(candidate.element) else {
-                    waiting.append(candidate.meetingApp.displayName)
-                    continue
-                }
-                let title = candidate.meetingApp.meetingTitle(candidate.element, anchor: anchor)
-                attachment = candidate
-                session = Session(options: options, live: live, meetingApp: candidate.meetingApp, title: title)
-                if let session { startSlides(candidate, title: title, session: session) }
-                leaveMissingSince = nil
-                if !options.quiet {
-                    status("joined \"\(title)\" in \(candidate.meetingApp.displayName) (pid \(candidate.pid))")
-                }
-                break
-            }
-            if session == nil, !unreadable.isEmpty, now.timeIntervalSince(lastUnreadableWarning) > 60 {
-                lastUnreadableWarning = now
-                if !options.quiet {
-                    status("cannot read the accessibility tree of \(unreadable.joined(separator: ", "))")
-                }
-            }
-            if session == nil, !waiting.isEmpty, waiting != lastWaitingApps {
-                // Transition log (app opened/quit/reopened), not a heartbeat:
-                // a Slack idling all day would otherwise spam every 30s.
-                lastWaitingApps = waiting
-                if !options.quiet {
-                    status("\(waiting.joined(separator: ", ")) is running, waiting for a meeting")
-                }
-            } else if session != nil || waiting.isEmpty {
-                lastWaitingApps = []
-            }
-        } else if let current = attachment {
-            func endSession(_ reason: String) {
-                if !options.quiet { status("\(reason), ending session") }
-                stopSlides()
-                session?.finish(at: now)
-                session = nil
-                attachment = nil
-                leaveMissingSince = nil
-                treeUnreadableSince = nil
-            }
-
-            if let forced = options.pid {
-                if forced != current.pid {
-                    endSession("\(current.meetingApp.displayName) restarted")
-                }
-            } else {
-                switch queryProcess(matching: current.meetingApp.processPattern) {
-                case .running(let livePID):
-                    // A new pid means a different instance entirely.
-                    if livePID != current.pid {
-                        endSession("\(current.meetingApp.displayName) restarted")
+            if session == nil {
+                // Look for a call in any supported app, re-resolving pids as apps
+                // are quit and reopened.
+                let candidates = runningApps()
+                // Drop wake bookkeeping for pids that no longer exist so app
+                // restarts start fresh. LOAD-BEARING: the attached session's pid
+                // rides along unconditionally — a pid lookup can miss it transiently, and
+                // pruning its entry mid-hollow-period would reset the attempt
+                // counts the "hollow for Ns" warnings count on.
+                let alive = Set(candidates.map(\.pid)).union(attachment.map { [$0.pid] } ?? [])
+                waker.prune(alive: alive)
+                var unreadable: [String] = []
+                var waiting: [String] = []
+                for candidate in candidates {
+                    guard waker.ensureReadable(candidate, now: now) else {
+                        unreadable.append(candidate.meetingApp.displayName)
+                        continue
                     }
-                case .notRunning:
-                    // The lookup is name-based against a snapshot that can go
-                    // stale; the pid itself is the ground truth. A pid that is
-                    // still alive means the snapshot is lying — a blind lookup
-                    // once ran for three days and would have called every
-                    // meeting over the moment it started.
-                    if kill(current.pid, 0) == 0 || errno == EPERM {
-                        if now.timeIntervalSince(lastProcessWarning) > 60 {
-                            lastProcessWarning = now
-                            status("\(current.meetingApp.displayName) is running but the app list cannot see it; trusting the process")
-                        }
-                    } else {
-                        // Quitting the app ends the meeting as surely as leaving does.
-                        endSession("\(current.meetingApp.displayName) quit")
+                    guard let anchor = candidate.meetingApp.meetingAnchor(candidate.element) else {
+                        waiting.append(candidate.meetingApp.displayName)
+                        continue
                     }
-                case .failed(let why):
-                    // The lookup itself failed; that says nothing about the app,
-                    // and ending the session here would truncate an active meeting.
-                    if now.timeIntervalSince(lastProcessWarning) > 60 {
-                        lastProcessWarning = now
-                        status("cannot tell whether \(current.meetingApp.displayName) is still running (\(why)); assuming it is")
+                    let title = candidate.meetingApp.meetingTitle(candidate.element, anchor: anchor)
+                    attachment = candidate
+                    session = Session(options: options, live: live, meetingApp: candidate.meetingApp, title: title)
+                    if let session { startSlides(candidate, title: title, session: session) }
+                    leaveMissingSince = nil
+                    if !options.quiet {
+                        status("joined \"\(title)\" in \(candidate.meetingApp.displayName) (pid \(candidate.pid))")
                     }
+                    break
                 }
-            }
-            if session != nil && axChildren(current.element).isEmpty {
-                // A failed read is not evidence that the call ended — but if it
-                // never recovers we are stuck watching a tree that will never
-                // answer, and would miss every later meeting.
-                let since = treeUnreadableSince ?? now
-                treeUnreadableSince = since
-                if now.timeIntervalSince(since) > 30 {
-                    endSession("lost the \(current.meetingApp.displayName) accessibility tree")
-                } else if now.timeIntervalSince(lastUnreadableWarning) > 60 {
+                if session == nil, !unreadable.isEmpty, now.timeIntervalSince(lastUnreadableWarning) > 60 {
                     lastUnreadableWarning = now
                     if !options.quiet {
-                        status("cannot read the \(current.meetingApp.displayName) accessibility tree")
+                        status("cannot read the accessibility tree of \(unreadable.joined(separator: ", "))")
                     }
                 }
-            } else if current.meetingApp.meetingAnchor(current.element) != nil {
-                leaveMissingSince = nil
-                treeUnreadableSince = nil
-            } else {
-                treeUnreadableSince = nil
-                // Debounce: the Leave button vanishes during UI transitions.
-                let missingSince = leaveMissingSince ?? now
-                leaveMissingSince = missingSince
-                if now.timeIntervalSince(missingSince) > 10 {
-                    endSession("left \"\(session?.title ?? "")\"")
+                if session == nil, !waiting.isEmpty, waiting != lastWaitingApps {
+                    // Transition log (app opened/quit/reopened), not a heartbeat:
+                    // a Slack idling all day would otherwise spam every 30s.
+                    lastWaitingApps = waiting
+                    if !options.quiet {
+                        status("\(waiting.joined(separator: ", ")) is running, waiting for a meeting")
+                    }
+                } else if session != nil || waiting.isEmpty {
+                    lastWaitingApps = []
+                }
+            } else if let current = attachment {
+                func endSession(_ reason: String) {
+                    if !options.quiet { status("\(reason), ending session") }
+                    stopSlides()
+                    session?.finish(at: now)
+                    session = nil
+                    attachment = nil
+                    leaveMissingSince = nil
+                    treeUnreadableSince = nil
+                }
+
+                if let forced = options.pid {
+                    if forced != current.pid {
+                        endSession("\(current.meetingApp.displayName) restarted")
+                    }
+                } else {
+                    switch queryProcess(matching: current.meetingApp.processPattern) {
+                    case .running(let livePID):
+                        // A new pid means a different instance entirely.
+                        if livePID != current.pid {
+                            endSession("\(current.meetingApp.displayName) restarted")
+                        }
+                    case .notRunning:
+                        // The lookup is name-based against a snapshot that can go
+                        // stale; the pid itself is the ground truth. A pid that is
+                        // still alive means the snapshot is lying — a blind lookup
+                        // once ran for three days and would have called every
+                        // meeting over the moment it started.
+                        if kill(current.pid, 0) == 0 || errno == EPERM {
+                            if now.timeIntervalSince(lastProcessWarning) > 60 {
+                                lastProcessWarning = now
+                                status("\(current.meetingApp.displayName) is running but the app list cannot see it; trusting the process")
+                            }
+                        } else {
+                            // Quitting the app ends the meeting as surely as leaving does.
+                            endSession("\(current.meetingApp.displayName) quit")
+                        }
+                    case .failed(let why):
+                        // The lookup itself failed; that says nothing about the app,
+                        // and ending the session here would truncate an active meeting.
+                        if now.timeIntervalSince(lastProcessWarning) > 60 {
+                            lastProcessWarning = now
+                            status("cannot tell whether \(current.meetingApp.displayName) is still running (\(why)); assuming it is")
+                        }
+                    }
+                }
+                if session != nil && axChildren(current.element).isEmpty {
+                    // A failed read is not evidence that the call ended — but if it
+                    // never recovers we are stuck watching a tree that will never
+                    // answer, and would miss every later meeting.
+                    let since = treeUnreadableSince ?? now
+                    treeUnreadableSince = since
+                    if now.timeIntervalSince(since) > 30 {
+                        endSession("lost the \(current.meetingApp.displayName) accessibility tree")
+                    } else if now.timeIntervalSince(lastUnreadableWarning) > 60 {
+                        lastUnreadableWarning = now
+                        if !options.quiet {
+                            status("cannot read the \(current.meetingApp.displayName) accessibility tree")
+                        }
+                    }
+                } else if let anchor = current.meetingApp.meetingAnchor(current.element) {
+                    if let active = session, current.meetingApp.meetingMinimized(current.element) {
+                        active.wentOutOfView()
+                    } else if session?.outOfView == true {
+                        session?.backInView()
+                    } else if leaveMissingSince != nil, let previous = lastAnchor, !CFEqual(previous, anchor) {
+                        // Back after an absence as a different element: the
+                        // meeting was left and rejoined faster than the debounce
+                        // below, and the app may have reset its captions
+                        // meanwhile (Slack does).
+                        session?.meetingRejoined()
+                    }
+                    lastAnchor = anchor
+                    leaveMissingSince = nil
+                    treeUnreadableSince = nil
+                } else {
+                    treeUnreadableSince = nil
+                    // Debounce: the Leave button vanishes during UI transitions.
+                    let missingSince = leaveMissingSince ?? now
+                    leaveMissingSince = missingSince
+                    if now.timeIntervalSince(missingSince) > 10 {
+                        // A window that still exists out of view is a meeting
+                        // still going on; only its closing ends the session.
+                        if let active = session,
+                           current.meetingApp.meetingOutOfView(pid: current.pid, title: active.title) {
+                            active.wentOutOfView()
+                        } else {
+                            endSession("left \"\(session?.title ?? "")\"")
+                        }
+                    }
                 }
             }
         }
-    }
 
-    if let active = session, let current = attachment {
-        for event in slideCapture?.takeEvents() ?? [] { active.noteSlide(event) }
-        active.tick(app: current.element, pid: current.pid, now: now)
-        usleep(options.intervalMs * 1000)
-    } else {
-        usleep(options.idleIntervalMs * 1000)
+        if let active = session, let current = attachment {
+            for event in slideCapture?.takeEvents() ?? [] { active.noteSlide(event) }
+            active.tick(app: current.element, pid: current.pid, now: now)
+            usleep(options.intervalMs * 1000)
+        } else {
+            usleep(options.idleIntervalMs * 1000)
+        }
     }
 }
 
