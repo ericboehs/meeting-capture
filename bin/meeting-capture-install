@@ -120,9 +120,11 @@ extra_flag_strings() { # extra_flag_strings <file>
   while IFS= read -r line || [[ -n $line ]]; do
     read -ra words <<<"${line%%#*}"
     for word in "${words[@]+"${words[@]}"}"; do
-      word=${word//&/&amp;}
-      word=${word//</&lt;}
-      word=${word//>/&gt;}
+      # Quoted replacements: since bash 5.2 (patsub_replacement) a bare &
+      # in one means the matched text, so &lt; would come out as <lt;.
+      word=${word//&/"&amp;"}
+      word=${word//</"&lt;"}
+      word=${word//>/"&gt;"}
       printf '    <string>%s</string>\n' "$word"
     done
   done <"$1"

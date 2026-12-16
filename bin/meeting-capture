@@ -3476,18 +3476,18 @@ func captureSlackRoster(pid: pid_t, deadline: Date? = nil) -> RosterOutcome {
     return .captured(RosterSnapshot(people: people, expected: paged ? nil : people.count))
 }
 
-/// The huddle ⋮ menu's "Show captions" entry, which opens a submenu.
-/// Only the French label has been seen; the English one is a guess.
 /// Which of the ⋮ → Show captions submenu's two options draws the overlay
 /// and which opens the side panel, from their AX titles, or nil when the
 /// titles are not ones known here. The titles say what each option does,
 /// while French Slack's visible labels have it the wrong way round
 /// (2026-11-25): « À côté de la vidéo » draws the overlay and « Dans la
-/// vidéo » opens the panel. Slack's French strings also carry a suffix,
-/// "(s’ouvre dans une nouvelle fenêtre)", so titles are matched by prefix.
+/// vidéo » opens the panel. The titles carry a suffix, "(opens in a new
+/// window)" / "(s’ouvre dans une nouvelle fenêtre)", so they are matched
+/// by prefix. The English ones are from Slack's web client (2026-12-16),
+/// where the submenu reads "Display as…", "Closed captions", "Side-by-side".
 func slackCaptionOptionOrder(_ titles: [String]) -> (overlay: Int, panel: Int)? {
-    let overlayTitles = ["Sous-titres fermés"]
-    let panelTitles = ["Côte à côte"]
+    let overlayTitles = ["Sous-titres fermés", "Closed captions"]
+    let panelTitles = ["Côte à côte", "Side-by-side"]
     func index(of known: [String]) -> Int? {
         let found = titles.indices.filter { index in known.contains { titles[index].hasPrefix($0) } }
         return found.count == 1 ? found[0] : nil
@@ -3497,6 +3497,8 @@ func slackCaptionOptionOrder(_ titles: [String]) -> (overlay: Int, panel: Int)? 
     return (overlay, panel)
 }
 
+/// The huddle ⋮ menu's "Show captions" entry, which opens a submenu. The
+/// French label was seen live; the English one is in Slack's web client.
 func isSlackCaptionsMenuItem(_ title: String) -> Bool {
     let label = title.lowercased()
     return label.contains("sous-titres") || label.contains("caption")

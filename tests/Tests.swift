@@ -1486,7 +1486,10 @@ do {
                 "titles with Slack's new-window suffix match by prefix")
     expectEqual(order(["À côté de la vidéo", "Dans la vidéo"]), nil,
                 "the visible labels, which French Slack has backwards, are never used to choose")
-    expectEqual(order(["Closed captions", "Side by side"]), nil,
+    expectEqual(order(["Closed captions (opens in a new window)", "Side-by-side (opens in a new window)"]), [0, 1],
+                "English options by title, with the new-window suffix")
+    expectEqual(order(["Side-by-side", "Closed captions"]), [1, 0], "English options reordered")
+    expectEqual(order(["Subtítulos", "En paralelo"]), nil,
                 "titles not known here: nil, and the caller falls back to position")
     expectEqual(order(["Sous-titres fermés", "Sous-titres fermés"]), nil, "two options with the same title: nil")
     expectEqual(order(["Sous-titres fermés"]), nil, "not two options: nil")
