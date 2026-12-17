@@ -119,7 +119,7 @@ write a second transcript of the same meeting.
 | `--popout-chat` | Open the meeting chat so it is recorded unattended; in Teams it also gets its own window |
 | `--people-snapshot` | Record who was in the meeting, once (Teams, Meet) |
 | `--slides` | Save each slide or page of a screen share as an image, with OCR text (Teams, Meet); see [Slides](#slides) |
-| `--slack-caption-language <code>` | Slack: switch a huddle's captions to this language (`fr`) when they start in another one. This changes the language for everyone in the huddle. Needs Slack's French interface for now |
+| `--slack-caption-language <code>` | Slack: switch a huddle's captions to this language (`fr`) when they start in another one. This changes the language for everyone in the huddle. Needs Slack in English or French |
 | `--skip-empty-meetings` | Leave no file for a meeting where nothing was said, even if its participant list was read |
 | `--dir <path>` | Output directory |
 | `--follow`, `--watch` | Watch whatever the running daemon is recording, never record |
@@ -580,6 +580,49 @@ Implement `MeetingApp` — roughly a dozen small methods over the accessibility
 
 tree — and add it to `supportedApps`. Everything else (sessions, files, the
 terminal view, the daemon) is app-agnostic.
+
+### Adding an interface language
+
+The words Teams and Slack print in their own interface, and that
+meeting-capture looks for in the accessibility tree, are kept together in
+`interfaceLanguages`, one entry per interface language: English and French
+today. The daemon cannot tell which language an app runs in, so it tries
+every entry. A new language is a new entry. Read the labels from the app's
+accessibility tree, since the visible text can differ. Leave a label empty
+until it has been seen. `tests/run.sh` fails on an empty label unless the
+test lists it as a known gap. Zoom and Meet have only been seen in English,
+so their labels are not in the table yet.
+
+### Choosing what to anchor on
+
+Every app redesigns, renames and rebuilds its interface, so anchor on what
+changes least. In order of preference:
+
+1. A DOM id or AXIdentifier that names the element: `hangup-button`,
+   `call-duration-custom`, `huddle-language-fr-FR`. It counts as stable only
+   once it has been seen the same in two sessions, or in two interface
+   languages.
+2. The element's AX role and a label from `interfaceLanguages`.
+3. Structure: role, parent, neighbours.
+
+Never use one of these alone. Use them only to narrow a search or confirm a
+match:
+
+- Class names, hashed or readable. Hashed ones change with a build: Slack's
+  Leave button was `leaveButton__wzISw` in November 2026 and `wzISwT` a month
+  later. Readable ones follow redesigns, and their names show it:
+  `p-ia4_client`, `p-window_layout_wrapper--multi-view--tahoe`.
+- Ids that are generated or numbered: `menu-21206-6`, a modal's UUID, a
+  virtual list's row number, `roster-title-section-2`.
+- Positions: the nth window, menu item or child.
+
+When an attribute has gone missing in a past version, keep the label as a
+fallback. Newer Teams builds dropped the roster's section ids, for one.
+When no anchor is found, say so in the daemon's log so the drift shows. For
+example, when it does not know the ⋮ menu's caption options by title, it
+logs that it is taking them by position. Code written before this rule still
+anchors on class names in places, Slack's mostly, and moves off them as it
+is touched.
 
 ## Tests
 

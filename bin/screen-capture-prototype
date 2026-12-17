@@ -600,8 +600,10 @@ struct Detector {
     /// the next settled frame quietly becomes the new reference instead.
     var rebaselining = false
     /// Whether this settled screen has been judged yet, so it isn't re-judged
-    /// (and re-logged) every tick.
-    private var judged: Bool = false
+    /// (and re-logged) every tick. Not private: with the CI's Swift, one private
+    /// stored property makes the memberwise init private too, and the tests
+    /// build a Detector with it.
+    var judged: Bool = false
     let decay: Float = 0.85, maskLevel: Float = 0.4
 
     struct Reading {
