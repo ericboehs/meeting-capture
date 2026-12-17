@@ -119,7 +119,7 @@ write a second transcript of the same meeting.
 | `--popout-chat` | Open the meeting chat so it is recorded unattended; in Teams it also gets its own window |
 | `--people-snapshot` | Record who was in the meeting, once (Teams, Meet) |
 | `--slides` | Save each slide or page of a screen share as an image, with OCR text (Teams, Meet); see [Slides](#slides) |
-| `--slack-caption-language <code>` | Slack: switch a huddle's captions to this language (`fr`) when they start in another one. This changes the language for everyone in the huddle. Needs Slack's French interface for now |
+| `--slack-caption-language <code>` | Slack: switch a huddle's captions to this language (`fr`) when they start in another one. This changes the language for everyone in the huddle. Needs Slack in English or French |
 | `--skip-empty-meetings` | Leave no file for a meeting where nothing was said, even if its participant list was read |
 | `--dir <path>` | Output directory |
 | `--follow`, `--watch` | Watch whatever the running daemon is recording, never record |
@@ -580,6 +580,18 @@ Implement `MeetingApp` — roughly a dozen small methods over the accessibility
 
 tree — and add it to `supportedApps`. Everything else (sessions, files, the
 terminal view, the daemon) is app-agnostic.
+
+### Adding an interface language
+
+The words Teams and Slack print in their own interface, and that
+meeting-capture looks for in the accessibility tree, are kept together in
+`interfaceLanguages`, one entry per interface language: English and French
+today. The daemon cannot tell which language an app runs in, so it tries
+every entry. A new language is a new entry. Read the labels from the app's
+accessibility tree, since the visible text can differ. Leave a label empty
+until it has been seen. `tests/run.sh` fails on an empty label unless the
+test lists it as a known gap. Zoom and Meet have only been seen in English,
+so their labels are not in the table yet.
 
 ## Tests
 

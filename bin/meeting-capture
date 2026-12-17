@@ -102,7 +102,7 @@ func usage() -> String {
                            Slack: switch a huddle's captions to this language
                            (\(slackCaptionLanguages.keys.sorted().joined(separator: ", "))) when they start in another one.
                            This changes the language for everyone in the
-                           huddle. Needs Slack's French interface for now
+                           huddle. Needs Slack in English or French
       --skip-empty-meetings
                            leave no file for a meeting where nothing was said,
                            even if its participant list was read
@@ -2011,6 +2011,137 @@ struct TreeWaker {
     mutating func prune(alive: Set<pid_t>) { ledger.prune(alive: alive) }
 }
 
+// MARK: - Interface labels
+
+/// The words Teams and Slack print in their own interface that meeting-capture
+/// matches against the accessibility tree, one entry per interface language.
+/// The daemon cannot ask an app which language it runs in, so every matcher
+/// tries every language here. Supporting another language is a new entry, not
+/// new code.
+///
+/// Each field holds the needle a matcher looks for, which is not always the
+/// whole label: a prefix where the app appends a count or a suffix, a word
+/// where the label varies. An empty field means the label has not been seen in
+/// that language. A matcher then does nothing for it, rather than guess at a
+/// wording that a wrong guess would turn into a wrong click. The
+/// "every language has every label" test lists each such gap and why.
+///
+/// Some labels stay where they are used. DOM ids and class names, and Slack's
+/// Captions-panel notices, which Slack writes in English even in French, do not
+/// depend on the interface language. Others have been seen only in English, and
+/// nothing is known to need them in French yet:
+/// - Teams' "Meeting with …" window title, a fallback for a 1:1 call while the
+///   WebView is hollow (its DOM ids find any meeting once it fills in), and
+///   the "Attendees" list, which falls back to the panel's outline;
+/// - Slack's "Huddle…" window titles, its English panel header row
+///   ("Captions are being generated…", "Change huddle language");
+/// - every label of Zoom and Meet.
+struct TeamsLabels {
+    /// The People panel's own description. French describes its toolbar
+    /// button the same way (isRosterPanel).
+    let rosterPanel: [String]
+    /// Start of the roster title for the people in the call: "In this
+    /// meeting (293)" / « Dans cette réunion, 20 au total ».
+    let rosterInMeeting: [String]
+    /// The word after the head count in that title's description: "293 total",
+    /// « 20 au total ».
+    let rosterTotal: [String]
+    /// Trailing state chips on a roster row's description ("Ada, Muted").
+    /// Not translations of each other: Teams shows different chips in each.
+    let rosterStates: [String]
+    /// The roster link that opens the full attendee list ("See more").
+    let rosterExpanders: [String]
+    /// Title of the window a viewed share opens in: "Shared content |
+    /// <meeting>" / « Contenu partagé | <meeting> ».
+    let sharedContentWindow: [String]
+}
+
+struct SlackLabels {
+    /// Marks the main workspace window's title: "… - Slack [Main]".
+    let mainWindowMarker: [String]
+    /// The huddle window's Leave button, matched whole after typographic
+    /// apostrophes are straightened on both sides.
+    let leaveHuddle: [String]
+    /// A word of the ⋮ menu entry "Show captions", matched case-insensitively
+    /// anywhere in its title.
+    let captionsMenuWord: [String]
+    /// Start of the AX title of the ⋮ → Show captions option that draws the
+    /// overlay, and of the one that opens the side panel.
+    let captionOverlayOption: [String]
+    let captionPanelOption: [String]
+    /// Start of the Captions panel header, which names the caption language:
+    /// "Captions are being generated in English (US). ".
+    let captionLanguageHeader: [String]
+    /// The button that confirms the language dialog behind that header. Its
+    /// radio buttons are not here: they name each language in itself, the
+    /// same in every interface (slackCaptionLanguages).
+    let captionLanguageConfirm: [String]
+}
+
+struct InterfaceLanguage {
+    let code: String
+    let teams: TeamsLabels
+    let slack: SlackLabels
+}
+
+/// English first: TeamsApp.shareWindowTitles keeps that order.
+let interfaceLanguages: [InterfaceLanguage] = [
+    InterfaceLanguage(
+        code: "en",
+        teams: TeamsLabels(
+            rosterPanel: ["Participants"],
+            rosterInMeeting: ["In this meeting"],
+            rosterTotal: ["total"],
+            rosterStates: ["Muted", "Unmuted", "Organizer", "Speaking", "Sharing", "Presenting",
+                           "Pinned", "Spotlighted", "On hold"],
+            rosterExpanders: ["See more"],
+            sharedContentWindow: ["Shared content"]),
+        slack: SlackLabels(
+            mainWindowMarker: ["[Main]"],
+            leaveHuddle: ["Leave Huddle"],
+            captionsMenuWord: ["caption"],
+            // From Slack's web client (2026-12-16), where the submenu reads
+            // "Display as…", "Closed captions", "Side-by-side".
+            captionOverlayOption: ["Closed captions"],
+            captionPanelOption: ["Side-by-side"],
+            // Seen live in the desktop app (2026-12-17), as were the option
+            // titles above, which carry a suffix "(opens in a new window)".
+            captionLanguageHeader: ["Captions are being generated in "],
+            captionLanguageConfirm: ["Continue"])),
+    InterfaceLanguage(
+        code: "fr",
+        teams: TeamsLabels(
+            rosterPanel: ["Participants"],
+            rosterInMeeting: ["Dans cette réunion"],
+            rosterTotal: ["au total"],
+            rosterStates: ["Micro désactivé", "Micro activé", "Organisateur", "Organisatrice",
+                           "En réunion", "Acceptée", "Accepté", "Absent(e)", "Absent du bureau",
+                           "Hors connexion", "Disponible"],
+            // Educated guesses: no French roster long enough to paginate has
+            // been seen yet.
+            rosterExpanders: ["Afficher plus", "Voir plus"],
+            sharedContentWindow: ["Contenu partagé"]),
+        slack: SlackLabels(
+            mainWindowMarker: ["[principal]"],
+            leaveHuddle: ["Quitter l\u{2019}appel d\u{2019}équipe"],
+            captionsMenuWord: ["sous-titres"],
+            // Seen live (2026-11-25), with a suffix « (s’ouvre dans une
+            // nouvelle fenêtre) ».
+            captionOverlayOption: ["Sous-titres fermés"],
+            captionPanelOption: ["Côte à côte"],
+            captionLanguageHeader: ["Les sous-titres seront générés dans "],
+            captionLanguageConfirm: ["Continuer"])),
+]
+
+/// One label field across every interface language, in table order.
+func teamsLabels(_ field: KeyPath<TeamsLabels, [String]>) -> [String] {
+    interfaceLanguages.flatMap { $0.teams[keyPath: field] }
+}
+
+func slackLabels(_ field: KeyPath<SlackLabels, [String]>) -> [String] {
+    interfaceLanguages.flatMap { $0.slack[keyPath: field] }
+}
+
 // MARK: - Roster parsing (pure; the People panel drives the AX side)
 
 /// The participant count, read from the roster panel's title row — "In this
@@ -2026,9 +2157,12 @@ func rosterCount(from candidates: [String]) -> Int? {
     }
     for text in candidates {
         // "293 total" in English, "20 au total" in French.
-        if let range = text.range(of: "(\\d+) (au )?total", options: .regularExpression),
-           let digits = text[range].split(separator: " ").first, let n = Int(digits) {
-            return n
+        for word in teamsLabels(\.rosterTotal) {
+            let pattern = "(\\d+) " + NSRegularExpression.escapedPattern(for: word)
+            if let range = text.range(of: pattern, options: .regularExpression),
+               let digits = text[range].split(separator: " ").first, let n = Int(digits) {
+                return n
+            }
         }
     }
     return nil
@@ -2040,19 +2174,15 @@ func rosterCount(from candidates: [String]) -> Int? {
 /// added to the chat but are not in the call (« Autres invités », « Personnes
 /// ajoutées à la conversation », sections 3 and 4). Only the first is the room.
 /// Recognised by its text in the languages known here, or by that id.
-let rosterInMeetingPhrases = ["In this meeting", "Dans cette réunion"]
 let rosterInMeetingSectionID = "roster-title-section-2"
 
 func isInMeetingRosterSection(domID: String, texts: [String]) -> Bool {
     if domID == rosterInMeetingSectionID { return true }
-    return texts.contains { text in rosterInMeetingPhrases.contains { text.hasPrefix($0) } }
+    return texts.contains { text in teamsLabels(\.rosterInMeeting).contains { text.hasPrefix($0) } }
 }
 
-/// Trailing state chips on a row's description, in English and French.
-private let rosterStateWords: Set<String> = ["Muted", "Unmuted", "Organizer",
-    "Speaking", "Sharing", "Presenting", "Pinned", "Spotlighted", "On hold",
-    "Micro désactivé", "Micro activé", "Organisateur", "Organisatrice", "En réunion",
-    "Acceptée", "Accepté", "Absent(e)", "Absent du bureau", "Hors connexion", "Disponible"]
+/// Trailing state chips on a row's description, in every language known.
+private let rosterStateWords = Set(teamsLabels(\.rosterStates))
 
 /// A row's description is "<Name>[, <state>]…" — "Allen, Mary Catherine,
 /// Organizer, Muted". The trailing states are chips, not parts of the name;
@@ -2082,9 +2212,8 @@ func bareName(from description: String) -> String {
 /// What it really means is "the server has not sent these yet", and the only
 /// thing that helps is waiting at the bottom of the list.
 ///
-/// The French labels are educated guesses: no French roster long enough to
-/// paginate has been seen yet.
-func isRosterExpander(_ text: String) -> Bool { ["See more", "Afficher plus", "Voir plus"].contains(text) }
+/// The French labels are educated guesses (interfaceLanguages).
+func isRosterExpander(_ text: String) -> Bool { teamsLabels(\.rosterExpanders).contains(text) }
 /// "+203 more" — or its translation: a leading "+<number>" and a word after.
 func rosterBacklog(_ text: String) -> Int? {
     guard let range = text.range(of: "^\\+(\\d+) \\S", options: .regularExpression) else { return nil }
@@ -2207,7 +2336,7 @@ func axActionNames(_ element: AXUIElement) -> [String] {
 /// In French the toolbar button that opens it is described "Participants"
 /// too (in English it says "People"), so buttons never count.
 func isRosterPanel(_ element: AXUIElement) -> Bool {
-    axDescription(element) == "Participants"
+    teamsLabels(\.rosterPanel).contains(axDescription(element))
         && axDomID(element) != "roster-button"
         && axString(element, kAXRoleAttribute) != kAXButtonRole
 }
@@ -2611,7 +2740,7 @@ final class TeamsApp: MeetingApp {
     let displayName = "Microsoft Teams"
     // Teams opens a viewed share in a window of its own: "Shared content | <meeting>",
     // « Contenu partagé | <meeting> » in French.
-    let shareWindowTitles = ["Shared content", "Contenu partagé"]
+    let shareWindowTitles = teamsLabels(\.sharedContentWindow)
     let processPattern = "Microsoft Teams.app/Contents/MacOS/MSTeams"
     let captionPressToggles = true
     // The People panel lists everyone, expandable page by page — with real
@@ -3248,25 +3377,40 @@ func keyCode(typing character: String) -> CGKeyCode? {
 /// lives there.
 func slackHuddleCandidates(titles: [String]) -> [Int] {
     let eligible = titles.indices.filter { index in
-        !["[Main]", "[principal]"].contains { titles[index].contains($0) }
+        !slackLabels(\.mainWindowMarker).contains { titles[index].contains($0) }
     }
     let huddles = eligible.filter { titles[$0].hasPrefix("Huddle") }
     return huddles + eligible.filter { !huddles.contains($0) }
 }
 
 /// Huddle caption languages --slack-caption-language accepts: each code with
-/// the language's name as French Slack's language dialog titles its radio
-/// button. Huddles in French Slack still start captioned in English, which
-/// writes French speech as English nonsense.
+/// the language's name as Slack's language dialog titles its radio button.
+/// The dialog names every language in itself, whatever the interface
+/// language: « Français (France) » in English Slack too (2026-12-17), next to
+/// "Deutsch (Deutschland)" and "日本語". So the names are not in
+/// interfaceLanguages. Huddles still start captioned in English, which writes
+/// French speech as English nonsense.
 let slackCaptionLanguages = ["fr": "Français (France)"]
 
+/// The interface language a Captions panel header is written in, when its
+/// language dialog is known here: "Captions are being generated in
+/// <language>.", « Les sous-titres seront générés dans <langue>. ».
+func slackCaptionHeaderLanguage(_ header: String) -> (labels: SlackLabels, prefix: String)? {
+    for language in interfaceLanguages {
+        if let prefix = language.slack.captionLanguageHeader.first(where: { header.hasPrefix($0) }) {
+            return (language.slack, prefix)
+        }
+    }
+    return nil
+}
+
 /// The radio button to choose in the huddle language dialog, read from the
-/// Captions panel header, or nil when nothing should change. French Slack
-/// says "Les sous-titres seront générés dans <langue>."; a header in another
-/// interface language is left alone, since its wording is not known here.
+/// Captions panel header, or nil when nothing should change. A header in an
+/// interface language whose wording is not known here is left alone. The
+/// header names the current language in itself too ("English (US)" in French
+/// Slack), so it compares with the radio title in any interface.
 func slackCaptionLanguageSwitch(header: String, want: String?) -> String? {
-    let prefix = "Les sous-titres seront générés dans "
-    guard let want, header.hasPrefix(prefix) else { return nil }
+    guard let want, let (_, prefix) = slackCaptionHeaderLanguage(header) else { return nil }
     let current = header.dropFirst(prefix.count)
     let language = want.prefix { $0 != " " }
     return current.hasPrefix(language) ? nil : want
@@ -3486,8 +3630,8 @@ func captureSlackRoster(pid: pid_t, deadline: Date? = nil) -> RosterOutcome {
 /// by prefix. The English ones are from Slack's web client (2026-12-16),
 /// where the submenu reads "Display as…", "Closed captions", "Side-by-side".
 func slackCaptionOptionOrder(_ titles: [String]) -> (overlay: Int, panel: Int)? {
-    let overlayTitles = ["Sous-titres fermés", "Closed captions"]
-    let panelTitles = ["Côte à côte", "Side-by-side"]
+    let overlayTitles = slackLabels(\.captionOverlayOption)
+    let panelTitles = slackLabels(\.captionPanelOption)
     func index(of known: [String]) -> Int? {
         let found = titles.indices.filter { index in known.contains { titles[index].hasPrefix($0) } }
         return found.count == 1 ? found[0] : nil
@@ -3501,7 +3645,7 @@ func slackCaptionOptionOrder(_ titles: [String]) -> (overlay: Int, panel: Int)? 
 /// French label was seen live; the English one is in Slack's web client.
 func isSlackCaptionsMenuItem(_ title: String) -> Bool {
     let label = title.lowercased()
-    return label.contains("sous-titres") || label.contains("caption")
+    return slackLabels(\.captionsMenuWord).contains { label.contains($0.lowercased()) }
 }
 
 /// The huddle's Leave button: "Leave Huddle", « Quitter l’appel d’équipe » in
@@ -3515,8 +3659,9 @@ func isSlackCaptionsMenuItem(_ title: String) -> Bool {
 /// while the real huddle window was out of view (2026-11-25).
 func isSlackLeaveButton(description: String, classes: [String]) -> Bool {
     if classes.contains(where: { $0.hasPrefix("p-huddle_channel_header_button") }) { return false }
-    let label = description.replacingOccurrences(of: "\u{2019}", with: "'")
-    return ["Leave Huddle", "Quitter l'appel d'équipe"].contains(label)
+    let straight = { (text: String) in text.replacingOccurrences(of: "\u{2019}", with: "'") }
+    let label = straight(description)
+    return slackLabels(\.leaveHuddle).contains { straight($0) == label }
         || classes.contains { $0.hasPrefix("leaveButton__") }
 }
 
@@ -3803,10 +3948,10 @@ final class SlackApp: MeetingApp {
         if showCaptionsOverlay(window, pid: pid) != .unreachable { panelEnsured = true }
     }
 
-    /// With Slack in French, huddles still start captioned in English, which
-    /// writes French speech as English nonsense. Switch the huddle to French
-    /// from the Captions panel header: its link opens a dialog of radio
-    /// buttons and a Continuer button. The language is the huddle's, so this
+    /// Huddles start captioned in English, which writes French speech as
+    /// English nonsense. Switch the huddle to the language asked for from the
+    /// Captions panel header: its link opens a dialog of radio buttons and a
+    /// Continue button (« Continuer »). The language is the huddle's, so this
     /// changes it for everyone in it, as Slack's own toast says.
     private func ensureLanguage(_ app: AXUIElement, pid: pid_t, now: Date) {
         guard captionLanguage != nil, !languageChecked, languageTries < 2, now >= nextLanguageTry,
@@ -3815,7 +3960,8 @@ final class SlackApp: MeetingApp {
                   axClasses($0).contains("p-huddle_event_log__header_text")
               }) else { return }
         let said = axStaticTexts(header).first ?? ""
-        guard let target = slackCaptionLanguageSwitch(header: said, want: captionLanguage) else {
+        guard let target = slackCaptionLanguageSwitch(header: said, want: captionLanguage),
+              let (labels, prefix) = slackCaptionHeaderLanguage(said) else {
             languageChecked = true
             return
         }
@@ -3843,14 +3989,15 @@ final class SlackApp: MeetingApp {
         AXUIElementPerformAction(radio, kAXPressAction as CFString)
         usleep(400_000)
         guard let proceed = findElement(from: dialog, where: {
-                  axString($0, kAXRoleAttribute) == "AXButton" && axString($0, kAXTitleAttribute) == "Continuer"
+                  axString($0, kAXRoleAttribute) == "AXButton"
+                      && labels.captionLanguageConfirm.contains(axString($0, kAXTitleAttribute))
               }), !axClasses(proceed).contains("c-button--disabled") else {
             escape()
-            status("Slack huddle language: choosing \(target) did not enable Continuer; closed the dialog")
+            status("Slack huddle language: choosing \(target) did not enable \(labels.captionLanguageConfirm.joined(separator: "/")); closed the dialog")
             return
         }
         AXUIElementPerformAction(proceed, kAXPressAction as CFString)
-        let from = said.replacingOccurrences(of: "Les sous-titres seront générés dans ", with: "")
+        let from = said.replacingOccurrences(of: prefix, with: "")
             .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
         status("Slack huddle language: switched captions from \(from) to \(target)")
     }

@@ -2449,6 +2449,118 @@ do {
     }
 }
 
+// --- interfaceLanguages -------------------------------------------------
+
+// Every language has every label, but for the gaps below: labels that have
+// not been seen in that language. Anything else left empty is a forgotten
+// field in a new entry.
+do {
+    // None today: English and French have both been read in full.
+    let gaps: [String: String] = [:]
+    func isEmpty(_ value: Any) -> Bool? {
+        guard let list = value as? [String] else { return nil }
+        return list.isEmpty || list.contains("")
+    }
+    var seen = Set<String>()
+    for language in interfaceLanguages {
+        for (app, labels) in [("teams", language.teams as Any), ("slack", language.slack as Any)] {
+            for child in Mirror(reflecting: labels).children {
+                let name = "\(language.code).\(app).\(child.label ?? "?")"
+                guard let empty = isEmpty(child.value) else {
+                    expectTrue(false, "\(name) is a list of labels")
+                    continue
+                }
+                seen.insert(name)
+                if let reason = gaps[name] {
+                    expectTrue(empty, "\(name) is empty: \(reason)")
+                } else {
+                    expectTrue(!empty, "\(name) has labels")
+                }
+            }
+        }
+    }
+    expectTrue(gaps.keys.allSatisfy(seen.contains), "every known gap names a real field")
+    expectEqual(Set(interfaceLanguages.map(\.code)).count, interfaceLanguages.count, "one entry per language")
+    expectEqual(interfaceLanguages.first?.code, "en", "English first, so share window titles keep their order")
+}
+
+// The table holds exactly the labels the matchers held inline before it, so
+// gathering them changed nothing.
+expectEqual(teamsLabels(\.rosterInMeeting), ["In this meeting", "Dans cette réunion"], "roster section titles, as before")
+expectEqual(Set(teamsLabels(\.rosterStates)), ["Muted", "Unmuted", "Organizer",
+    "Speaking", "Sharing", "Presenting", "Pinned", "Spotlighted", "On hold",
+    "Micro désactivé", "Micro activé", "Organisateur", "Organisatrice", "En réunion",
+    "Acceptée", "Accepté", "Absent(e)", "Absent du bureau", "Hors connexion", "Disponible"],
+    "roster state chips, as before")
+expectEqual(Set(teamsLabels(\.rosterExpanders)), ["See more", "Afficher plus", "Voir plus"], "roster expanders, as before")
+expectEqual(Set(teamsLabels(\.rosterPanel)), ["Participants"], "People panel description, as before")
+expectEqual(slackLabels(\.mainWindowMarker), ["[Main]", "[principal]"], "main window markers, as before")
+expectEqual(Set(slackLabels(\.captionOverlayOption)), ["Sous-titres fermés", "Closed captions"], "overlay option titles, as before")
+expectEqual(Set(slackLabels(\.captionPanelOption)), ["Côte à côte", "Side-by-side"], "panel option titles, as before")
+expectEqual(Set(slackLabels(\.captionsMenuWord)), ["sous-titres", "caption"], "captions menu words, as before")
+expectEqual(slackLabels(\.captionLanguageHeader), ["Captions are being generated in ", "Les sous-titres seront générés dans "],
+            "the Captions panel header, seen live in English (2026-12-17) and French")
+expectEqual(slackLabels(\.captionLanguageConfirm), ["Continue", "Continuer"], "the language dialog's confirm button")
+expectEqual(slackCaptionLanguages, ["fr": "Français (France)"], "caption languages, as before")
+
+// English Slack's header, as read live (2026-12-17). Its dialog names French
+// « Français (France) », as French Slack's does.
+expectEqual(slackCaptionLanguageSwitch(header: "Captions are being generated in English (US). ", want: "Français (France)"),
+            "Français (France)", "English Slack captioning in English switches to French when asked")
+expectEqual(slackCaptionLanguageSwitch(header: "Captions are being generated in Français (France). ", want: "Français (France)"),
+            nil, "English Slack already captioning in French is left alone")
+expectEqual(slackCaptionHeaderLanguage("Captions are being generated in English (US). ")?.labels.captionLanguageConfirm,
+            ["Continue"], "English Slack's dialog is confirmed with Continue")
+
+// Every matcher accepts every language's labels.
+for language in interfaceLanguages {
+    let teams = language.teams, slack = language.slack, code = language.code
+    for title in teams.rosterInMeeting {
+        expectTrue(isInMeetingRosterSection(domID: "roster-title-section-9", texts: ["\(title) (3)"]),
+                   "\(code): \(title) marks the room's roster section")
+        for total in teams.rosterTotal {
+            expectEqual(rosterCount(from: ["\(title), 12 \(total)"]), 12, "\(code): \(title), 12 \(total) counts 12")
+        }
+    }
+    for state in teams.rosterStates {
+        expectEqual(bareName(from: "Ada Lovelace, \(state)"), "Ada Lovelace", "\(code): \(state) is a state chip")
+    }
+    for expander in teams.rosterExpanders {
+        expectTrue(isRosterExpander(expander), "\(code): \(expander) opens the full roster")
+    }
+    for title in teams.sharedContentWindow {
+        expectTrue(TeamsApp().shareWindowTitles.contains(title), "\(code): \(title) is a share window")
+    }
+    for marker in slack.mainWindowMarker {
+        expectEqual(slackHuddleCandidates(titles: ["general - DT - Slack \(marker)", "Huddle: #general"]), [1],
+                    "\(code): the \(marker) window is never searched for a huddle")
+    }
+    for leave in slack.leaveHuddle {
+        expectTrue(isSlackLeaveButton(description: leave, classes: []), "\(code): \(leave) is the Leave button")
+        expectTrue(isSlackLeaveButton(description: leave.replacingOccurrences(of: "\u{2019}", with: "'"), classes: []),
+                   "\(code): \(leave) with straight apostrophes too")
+    }
+    for word in slack.captionsMenuWord {
+        expectTrue(isSlackCaptionsMenuItem(word.uppercased()), "\(code): \(word) marks the captions menu entry, any case")
+    }
+    for overlay in slack.captionOverlayOption {
+        for panel in slack.captionPanelOption {
+            let order = slackCaptionOptionOrder(["\(panel) (suffix)", "\(overlay) (suffix)"])
+            expectTrue(order?.overlay == 1 && order?.panel == 0, "\(code): \(overlay) draws the overlay, \(panel) opens the panel")
+        }
+    }
+    for header in slack.captionLanguageHeader {
+        for (wanted, radio) in slackCaptionLanguages {
+            expectEqual(slackCaptionLanguageSwitch(header: "\(header)Elsewhere (Somewhere). ", want: radio), radio,
+                        "\(code): a header in another language switches to \(wanted)")
+            expectEqual(slackCaptionLanguageSwitch(header: "\(header)\(radio). ", want: radio), nil,
+                        "\(code): a header already in \(wanted) is left alone")
+        }
+        expectTrue(slackCaptionHeaderLanguage("\(header)X.")?.labels.captionLanguageConfirm == slack.captionLanguageConfirm,
+                   "\(code): the header picks its own dialog's confirm button")
+    }
+}
+
 // --- Summary ------------------------------------------------------------
 
 print(failures == 0 ? "\nall \(count) assertions passed" : "\n\(failures)/\(count) assertions FAILED")
