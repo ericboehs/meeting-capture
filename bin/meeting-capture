@@ -1543,6 +1543,10 @@ enum CaptionRequest {
     case alreadyOn
     /// The control wasn't reachable — no attempt was spent, try again later.
     case unreachable
+    /// The screen can't tell yet whether captions are on (Slack's overlay
+    /// hides in silence): nothing was pressed and nothing is wrong; ask again
+    /// later.
+    case notYet
 }
 
 /// How much of an app's UI is reachable through accessibility right now.
@@ -1639,6 +1643,10 @@ protocol MeetingApp {
     /// The meeting window is back in view: the next history read is a
     /// catch-up, returning only what was said while it was out of view.
     func beginCaptionCatchUp()
+
+    /// The meeting was left and joined again: whatever the app turned on for
+    /// captions may have been reset (Slack resets a huddle's captions).
+    func captionSurfacesReset()
 
     /// Called every poll while a meeting is being recorded, so an app can keep
     /// the surfaces it reads from readable — Teams stops updating a meeting
@@ -1748,6 +1756,7 @@ extension MeetingApp {
     func meetingOutOfView(pid: pid_t, title: String) -> Bool { false }
     func meetingMinimized(_ app: AXUIElement) -> Bool { false }
     func beginCaptionCatchUp() {}
+    func captionSurfacesReset() {}
     // Only Teams parks a covered window; everyone else keeps rendering.
     func maintainSurfaces(_ app: AXUIElement, pid: pid_t, now: Date,
                           popOutCaptions: Bool, popOutChat: Bool, popOutShare: Bool) {}
@@ -3457,12 +3466,8 @@ func captureSlackRoster(pid: pid_t, deadline: Date? = nil) -> RosterOutcome {
     AXUIElementSetMessagingTimeout(app, 5.0)
     let windows = axWindows(app)
     let titles = windows.map { axString($0, kAXTitleAttribute) }
-    let leave = { (e: AXUIElement) in
-        axString(e, kAXRoleAttribute) == kAXButtonRole
-            && isSlackLeaveButton(description: axDescription(e), classes: axClasses(e))
-    }
     guard let window = slackHuddleCandidates(titles: titles).map({ windows[$0] })
-        .first(where: { findElement(from: $0, where: leave) != nil })
+        .first(where: { slackHuddleLeaveButton(in: $0) != nil })
     else { return .failed("no Slack huddle is running") }
     let cells = findElements(from: window, limit: 400) { axClasses($0).contains("p-huddle_peer_tile") }
     let names = slackRosterNames(cells.map {
@@ -3499,6 +3504,28 @@ func slackCaptionOptionOrder(_ titles: [String]) -> (overlay: Int, panel: Int)? 
 
 /// The huddle ⋮ menu's "Show captions" entry, which opens a submenu. The
 /// French label was seen live; the English one is in Slack's web client.
+/// Is a huddle's caption overlay off, judged from the screen? The overlay
+/// hides in silence, so its absence alone says nothing. Speech says more: each
+/// time the Captions list's newest row changes, someone spoke, and an overlay
+/// that is on would have shown it. A change within `lead` seconds after the
+/// overlay was last seen is put down to it; two changes the overlay did not
+/// show, the last one at least `settle` seconds ago (the list can land before
+/// the overlay draws), mean it is off.
+func slackOverlayLooksOff(overlaySeenAt: Date?, rowChanges: [Date], now: Date,
+                          lead: TimeInterval = 5, settle: TimeInterval = 2) -> Bool {
+    let explainedUntil = overlaySeenAt.map { $0.addingTimeInterval(lead) } ?? .distantPast
+    let unshown = rowChanges.filter { $0 > explainedUntil && $0 <= now.addingTimeInterval(-settle) }
+    return unshown.count >= 2
+}
+
+/// Did the Captions list's highest-numbered drawn row show speech since the
+/// last look: a new row, or the same row with more words? A lower row is the
+/// list scrolled up, and the same row unchanged is the list scrolled back
+/// down: neither is speech.
+func slackCaptionsAdvanced(from seen: (index: Int, key: SegmentKey), to top: (index: Int, key: SegmentKey)) -> Bool {
+    top.index > seen.index || (top.index == seen.index && top.key != seen.key)
+}
+
 func isSlackCaptionsMenuItem(_ title: String) -> Bool {
     let label = title.lowercased()
     return label.contains("sous-titres") || label.contains("caption")
@@ -3518,6 +3545,30 @@ func isSlackLeaveButton(description: String, classes: [String]) -> Bool {
     let label = description.replacingOccurrences(of: "\u{2019}", with: "'")
     return ["Leave Huddle", "Quitter l'appel d'équipe"].contains(label)
         || classes.contains { $0.hasPrefix("leaveButton__") }
+}
+
+/// The main window's bottom bar, shown while the huddle window is elsewhere,
+/// has a Leave button of its own beside « Amener l'appel d'équipe au premier
+/// plan » / "Bring huddle to front". That button gives the bar away. Its
+/// class used to be "openHuddleWindow…", but Slack now ships
+/// obfuscated class names ("IaOKuz"), so it is known by its label as well:
+/// matching only the class let the main window pass for the huddle window,
+/// and its captions were looked for where there are none (2026-12-17).
+func isSlackBringHuddleToFront(description: String, classes: [String]) -> Bool {
+    let label = description.replacingOccurrences(of: "\u{2019}", with: "'")
+    return ["Bring huddle to front", "Amener l'appel d'équipe au premier plan"].contains(label)
+        || classes.contains { $0.hasPrefix("openHuddleWindow") }
+}
+
+/// The huddle window's Leave button, never the main window's bottom-bar one.
+func slackHuddleLeaveButton(in window: AXUIElement) -> AXUIElement? {
+    findElement(from: window) {
+        axString($0, kAXRoleAttribute) == kAXButtonRole
+            && isSlackLeaveButton(description: axDescription($0), classes: axClasses($0))
+            && !(axParent($0).map(axChildren) ?? []).contains { sibling in
+                isSlackBringHuddleToFront(description: axDescription(sibling), classes: axClasses(sibling))
+            }
+    }
 }
 
 // Slack is Electron: its tree starts switched off until woken, and its
@@ -3585,6 +3636,24 @@ final class SlackApp: MeetingApp {
     /// --slack-caption-language. Nil leaves the language alone.
     var captionLanguage: String?
     private var languageChecked = false
+    /// The evidence for slackOverlayLooksOff: when the overlay was last on
+    /// screen, and when the Captions list's newest row last changed.
+    private var overlaySeenAt: Date?
+    private var rowChanges: [Date] = []
+    /// The highest-numbered row the Captions list has shown, and its words.
+    private var newestRow: (index: Int, key: SegmentKey)?
+    /// Whether the history read is over: its scrolling is not speech.
+    private var historyRead = false
+    /// Overlay options chosen this session. The first is chosen without
+    /// evidence, as soon as the overlay is not seen; any later one only on
+    /// slackOverlayLooksOff, since the first may have switched off an overlay
+    /// that was on but silent.
+    private var overlayPresses = 0
+    private var warnedNoOverlayEvidence = false
+    /// Looks in a row that found no Captions tab in a readable window, and
+    /// menus that could not be reached, for ensurePanel.
+    private var panelMissingLooks = 0
+    private var panelUnreachable = 0
     private var languageTries = 0
     private var nextLanguageTry = Date.distantPast
 
@@ -3606,17 +3675,10 @@ final class SlackApp: MeetingApp {
     /// huddle costs one subtree walk per poll rather than one per window.
     private var cachedHuddleWindow: AXUIElement?
 
-    /// Not the one in the main window's bottom bar either, which Slack shows
-    /// while the huddle window is elsewhere, beside « Amener l'appel d'équipe
-    /// au premier plan » (class openHuddleWindow…).
+    /// Not the one in the main window's bottom bar either (see
+    /// isSlackBringHuddleToFront).
     private func leaveButton(in window: AXUIElement) -> AXUIElement? {
-        findElement(from: window) {
-            axString($0, kAXRoleAttribute) == kAXButtonRole
-                && isSlackLeaveButton(description: axDescription($0), classes: axClasses($0))
-                && !(axParent($0).map(axChildren) ?? []).contains { sibling in
-                    axClasses(sibling).contains { $0.hasPrefix("openHuddleWindow") }
-                }
-        }
+        slackHuddleLeaveButton(in: window)
     }
 
     /// Search the huddle-looking windows only, never the main workspace
@@ -3655,7 +3717,11 @@ final class SlackApp: MeetingApp {
     /// same sentence was written once from each.
     func captionsContainer(_ app: AXUIElement) -> AXUIElement? {
         guard let window = huddleWindow(app) else { return nil }
-        return findElement(from: window) { axClasses($0).contains(overlayClass) }
+        let overlay = findElement(from: window) { axClasses($0).contains(overlayClass) }
+        // Polled every tick while recording: the record slackOverlayLooksOff
+        // needs of when the overlay was last on screen.
+        if overlay != nil { overlaySeenAt = Date() }
+        return overlay
     }
 
     /// Slack shows no call clock in the huddle window.
@@ -3746,6 +3812,13 @@ final class SlackApp: MeetingApp {
         panelTries = 0
         nextPanelTry = .distantPast
         languageChecked = false
+        forgetSpeechEvidence()
+        overlaySeenAt = nil
+        historyRead = false
+        overlayPresses = 0
+        warnedNoOverlayEvidence = false
+        panelMissingLooks = 0
+        panelUnreachable = 0
         languageTries = 0
         nextLanguageTry = .distantPast
         historyPhase = .toTop
@@ -3783,10 +3856,46 @@ final class SlackApp: MeetingApp {
                           popOutCaptions: Bool, popOutChat: Bool, popOutShare: Bool) {
         ensurePanel(app, pid: pid, now: now)
         ensureLanguage(app, pid: pid, now: now)
+        noteSpeech(app, now: now)
+    }
+
+    /// Note when the Captions list gains a row, or its newest row grows:
+    /// speech, which an overlay that is on would have shown. Rows are judged
+    /// by their number, not by which one is drawn last: the list is virtual,
+    /// so scrolling it (the history read, or the user) changes what is drawn
+    /// without anyone speaking. A minimised window freezes the overlay
+    /// (meetingMinimized), so nothing is noted then, and what was is dropped.
+    private func noteSpeech(_ app: AXUIElement, now: Date) {
+        guard historyRead else { return }
+        if meetingMinimized(app) { forgetSpeechEvidence(); return }
+        guard let window = huddleWindow(app), let list = captionsPanelList(window),
+              let top = panelRows(list).compactMap({ row in row.index.map { (index: $0, key: row.key) } })
+                  .max(by: { $0.index < $1.index }) else { return }
+        guard let seen = newestRow else { newestRow = top; return }
+        guard slackCaptionsAdvanced(from: seen, to: top) else { return }
+        rowChanges = Array((rowChanges + [now]).suffix(10))
+        newestRow = top
+    }
+
+    private func forgetSpeechEvidence() {
+        rowChanges = []
+        newestRow = nil
+    }
+
+    func captionSurfacesReset() {
+        panelEnsured = false
+        panelTries = 0
+        panelMissingLooks = 0
+        panelUnreachable = 0
+        nextPanelTry = Date().addingTimeInterval(5)
+        overlayPresses = 0
+        warnedNoOverlayEvidence = false
+        overlaySeenAt = nil
+        forgetSpeechEvidence()
     }
 
     private func ensurePanel(_ app: AXUIElement, pid: pid_t, now: Date) {
-        guard !panelEnsured, panelTries < 3, now >= nextPanelTry,
+        guard !panelEnsured, now >= nextPanelTry,
               let window = huddleWindow(app) else { return }
         if captionsPanelList(window) != nil { panelEnsured = true; return }
         // A Captions tab in the side panel means captions are already on:
@@ -3798,9 +3907,31 @@ final class SlackApp: MeetingApp {
             status("selected Slack's Captions tab, already in the side panel")
             return
         }
-        panelTries += 1
-        nextPanelTry = now.addingTimeInterval(20)
-        if showCaptionsOverlay(window, pid: pid) != .unreachable { panelEnsured = true }
+        // No Captions tab means the side panel is off, so its option can be
+        // chosen without switching it off: but only in a window that is on
+        // screen with a readable tree, since a minimised window or a hollow
+        // tree shows no tab either.
+        nextPanelTry = now.addingTimeInterval(5)
+        guard !meetingMinimized(app), leaveButton(in: window) != nil else { panelMissingLooks = 0; return }
+        panelMissingLooks += 1
+        // After a choice, the tab must be missing at two looks 5 seconds
+        // apart before choosing again: choosing an open panel closes it.
+        guard panelMissingLooks >= (panelTries == 0 ? 1 : 2) else { return }
+        guard panelTries < 2, panelUnreachable < 5 else {
+            panelEnsured = true
+            status(panelTries >= 2
+                   ? "Slack ⋮ menu: no Captions tab after choosing the side panel twice; leaving it"
+                   : "Slack ⋮ menu: could not reach the side panel option \(panelUnreachable) times; leaving it")
+            return
+        }
+        panelMissingLooks = 0
+        // Only a choice that was made counts against the two.
+        if chooseCaptionOption(window, pid: pid, overlay: false) == .pressed {
+            panelTries += 1
+        } else {
+            panelUnreachable += 1
+            nextPanelTry = now.addingTimeInterval(20)
+        }
     }
 
     /// With Slack in French, huddles still start captioned in English, which
@@ -3885,6 +4016,10 @@ final class SlackApp: MeetingApp {
     func beginCaptionCatchUp() {
         panelEnsured = false
         panelTries = 0
+        panelMissingLooks = 0
+        panelUnreachable = 0
+        historyRead = false
+        forgetSpeechEvidence()
         // Let the tree settle after the window comes back before trusting
         // what the menu says is checked.
         nextPanelTry = Date().addingTimeInterval(5)
@@ -3920,7 +4055,8 @@ final class SlackApp: MeetingApp {
             }
             historyLocateTries += 1
             if historyLocateTries == 40 { status("Slack caption history: no Captions list found; skipping") }
-            return historyLocateTries >= 40 ? [] : nil
+            if historyLocateTries >= 40 { historyRead = true; return [] }
+            return nil
         }
         let rows = panelRows(list)
         switch historyPhase {
@@ -3954,6 +4090,7 @@ final class SlackApp: MeetingApp {
                     recoveredUpTo = history.absorb(merged) + merged.count
                     lastRecovered = merged.last
                 }
+                historyRead = true
                 return merged
             }
             scroll(toward: rows.last?.element, in: list, up: false)
@@ -4041,9 +4178,16 @@ final class SlackApp: MeetingApp {
         captionsContainer(app) != nil
     }
 
-    /// Turn on both caption views from the huddle's ⋮ menu → Show captions:
-    /// the overlay, which is what is read live, and the side panel, whose
+    /// Choose one caption option from the huddle's ⋮ menu → Show captions:
+    /// the overlay, which is what is read live, or the side panel, whose
     /// Captions tab keeps the whole huddle for the history and catch-up reads.
+    /// Each option toggles, so the caller decides from the screen whether to
+    /// ask (see ensurePanel and requestCaptions); the menu's own checkmarks
+    /// are not trusted. They read both unchecked in 10 of 12
+    /// openings logged from 2026-11-25 to 12-07, even right after both
+    /// options were chosen, and Slack's code checks each option by the other
+    /// one's state (Eric Boehs, 2026-12-17). They are still logged, as a
+    /// record of what they said.
     ///
     /// The submenu's two options are told apart by their AX titles (see
     /// slackCaptionOptionOrder), not their visible labels, which French Slack
@@ -4055,10 +4199,9 @@ final class SlackApp: MeetingApp {
     /// process reach them even with Slack in the background. So the menu
     /// button is pressed, then ↓ to the captions item and → into its submenu.
     /// The option is then pressed through AX, with ↩ only as a guarded
-    /// fallback (see choose). An option already checked is left alone, since
-    /// choosing it again would switch it off. Anything unexpected closes the
-    /// menus and gives up.
-    private func showCaptionsOverlay(_ window: AXUIElement, pid: pid_t) -> CaptionRequest {
+    /// fallback (see choose). Anything unexpected closes the menus and gives
+    /// up.
+    private func chooseCaptionOption(_ window: AXUIElement, pid: pid_t, overlay: Bool) -> CaptionRequest {
         // The ⋮ button: the last menu button in the toolbar that holds Leave,
         // other than the participants list and the arrows beside the mic,
         // camera and stickers. Slack nests it one level down with more people
@@ -4140,34 +4283,6 @@ final class SlackApp: MeetingApp {
             axClasses(item).contains("c-menu_item__button--checked")
                 || axChildren(item).contains { axClasses($0).contains("c-menu_item__checkmark") }
         }
-        /// The submenu's options as they read once Slack has drawn their
-        /// checks. Read the instant it opens, both came out unchecked with
-        /// the overlay on (2026-11-25, seen on a screen recording), so it is
-        /// read twice, a moment apart, and an option counts as off only if
-        /// both reads say so: choosing an option that is on switches it off.
-        func settledOff() -> (overlay: Bool, panel: Bool)? {
-            usleep(400_000)
-            guard let first = menus().last.map(items), first.count == 2 else { return nil }
-            usleep(400_000)
-            guard let second = menus().last.map(items), second.count == 2 else { return nil }
-            return (!checked(first[order.overlay]) && !checked(second[order.overlay]),
-                    !checked(first[order.panel]) && !checked(second[order.panel]))
-        }
-        // Captions on screen mean the overlay is on, whatever the menu says.
-        let overlayShowing = findElement(from: window) { axClasses($0).contains(self.overlayClass) } != nil
-        func describe(_ off: (overlay: Bool, panel: Bool)) -> String {
-            "overlay \(off.overlay ? "off" : "on"), side panel \(off.panel ? "off" : "on")"
-        }
-
-        // One opening reads the state and chooses the first option that is
-        // off there and then. Choosing closes the menu, so it is opened again
-        // only when the first read found both options off.
-        guard openSubmenu() != nil, let off = settledOff() else {
-            close()
-            status("Slack ⋮ menu: could not reach Show captions; will try again")
-            return .unreachable
-        }
-        let seen = describe(off)
         /// Choose the submenu option at `index` with AXPress, judged by its
         /// effect: the menus close, as they do on a click. Return is only a
         /// fallback, sent while the submenu is still open with the option
@@ -4187,38 +4302,60 @@ final class SlackApp: MeetingApp {
             key(36)
             return "Return"
         }
-        // The options to turn on, overlay first: true is the overlay.
-        let plan = [true, false].filter { $0 ? off.overlay && !overlayShowing : off.panel }
-        var turnedOn: [String] = []
-        for (step, overlay) in plan.enumerated() {
-            if step > 0 {
-                // Read again before choosing: choosing an option that is on
-                // switches it off.
-                guard openSubmenu() != nil, let now = settledOff(), overlay ? now.overlay : now.panel
-                else { close(); break }
-            }
-            guard let how = choose(overlay ? order.overlay : order.panel) else { close(); break }
-            turnedOn.append("\(overlay ? "overlay" : "side panel") (\(how))")
-            usleep(500_000)
+        let name = overlay ? "overlay" : "side panel"
+        guard openSubmenu() != nil, menus().last.map(items)?.count == 2 else {
             close()
-            // Give the menus time to go, or the next opening finds them.
-            for _ in 0..<10 where !menus().isEmpty { usleep(100_000) }
+            status("Slack ⋮ menu: could not reach Show captions; will try again")
+            return .unreachable
         }
-        if plan.isEmpty { close() }
-        guard !turnedOn.isEmpty else { return .alreadyOn }
-        status("Slack ⋮ menu: read \(seen); turned on \(turnedOn.joined(separator: " and "))")
+        // Give Slack a moment to draw its checks before recording them.
+        usleep(400_000)
+        let marks = menus().last.map(items).flatMap { $0.count == 2 ? $0 : nil }
+            .map { "overlay \(checked($0[order.overlay]) ? "checked" : "unchecked"), side panel \(checked($0[order.panel]) ? "checked" : "unchecked")" }
+            ?? "unreadable"
+        guard let how = choose(overlay ? order.overlay : order.panel) else {
+            close()
+            status("Slack ⋮ menu: could not choose the \(name) option; will try again")
+            return .unreachable
+        }
+        usleep(500_000)
+        close()
+        // Give the menus time to go, or the next opening finds them.
+        for _ in 0..<10 where !menus().isEmpty { usleep(100_000) }
+        status("Slack ⋮ menu: turned on the \(name) (\(how)); its checkmarks read \(marks)")
         return .pressed
     }
 
-    /// Only the overlay is worth turning on, since it is what gets read: the
-    /// side panel's Captions tab, which this used to select, fills the panel
-    /// and leaves the overlay off (2026-11-25), and it took the user's tab.
+    /// Only the overlay is asked for here, since it is what gets read live;
+    /// the side panel is ensurePanel's. The overlay's absence may be silence,
+    /// and choosing its option while it is on switches it off. So the first
+    /// choice is made without evidence, soon after joining, as before, and
+    /// any later one (Session allows two) only on slackOverlayLooksOff: speech
+    /// in the Captions list that the overlay did not show, which corrects a
+    /// first choice that switched a silent overlay off.
     func requestCaptions(pid: pid_t) -> CaptionRequest {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 5.0)
         if captionsContainer(app) != nil { return .alreadyOn }
         guard let window = huddleWindow(app) else { return .unreachable }
-        return showCaptionsOverlay(window, pid: pid)
+        // A minimised window freezes the overlay: its absence says nothing.
+        if meetingMinimized(app) { return .notYet }
+        if overlayPresses > 0 {
+            guard slackOverlayLooksOff(overlaySeenAt: overlaySeenAt, rowChanges: rowChanges, now: Date()) else {
+                if captionsPanelList(window) == nil, !warnedNoOverlayEvidence {
+                    warnedNoOverlayEvidence = true
+                    status("Slack: no caption overlay seen since choosing it, and the Captions tab is not showing to tell whether it is off; show the Captions tab, or turn captions on from the ⋮ menu")
+                }
+                return .notYet
+            }
+        }
+        let result = chooseCaptionOption(window, pid: pid, overlay: true)
+        if result == .pressed {
+            overlayPresses += 1
+            // The choice is judged by evidence gathered afresh.
+            rowChanges = []
+        }
+        return result
     }
 }
 
@@ -5937,6 +6074,7 @@ final class Session {
         nextCaptionCheck = .distantPast
         warnedCaptionsUnreachable = false
         captionsContainer = nil
+        meetingApp.captionSurfacesReset()
         if !options.quiet {
             status("rejoined \"\(title)\" in \(meetingApp.displayName); checking captions again")
         }
@@ -5997,6 +6135,8 @@ final class Session {
         case .alreadyOn:
             if !sawCaptions { captionsOnSince = now }
             sawCaptions = true
+            return
+        case .notYet:
             return
         case .unreachable:
             if !warnedCaptionsUnreachable, !options.quiet {

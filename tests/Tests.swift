@@ -1493,6 +1493,37 @@ do {
                 "titles not known here: nil, and the caller falls back to position")
     expectEqual(order(["Sous-titres fermés", "Sous-titres fermés"]), nil, "two options with the same title: nil")
     expectEqual(order(["Sous-titres fermés"]), nil, "not two options: nil")
+    do {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        func at(_ seconds: TimeInterval) -> Date { t0.addingTimeInterval(seconds) }
+        let now = at(60)
+        expectTrue(!slackOverlayLooksOff(overlaySeenAt: at(59), rowChanges: [at(40), at(50)], now: now),
+                   "the overlay on screen just now: not off")
+        expectTrue(slackOverlayLooksOff(overlaySeenAt: nil, rowChanges: [at(40), at(50)], now: now),
+                   "speech in the Captions list and never an overlay: off")
+        expectTrue(!slackOverlayLooksOff(overlaySeenAt: nil, rowChanges: [], now: now),
+                   "silence with the panel on: can't tell, so not off")
+        expectTrue(!slackOverlayLooksOff(overlaySeenAt: nil, rowChanges: [at(50)], now: now),
+                   "one change is not enough to judge")
+        expectTrue(!slackOverlayLooksOff(overlaySeenAt: at(48), rowChanges: [at(40), at(50)], now: now),
+                   "the overlay seen around the last change explains it")
+        expectTrue(slackOverlayLooksOff(overlaySeenAt: at(10), rowChanges: [at(30), at(50)], now: now),
+                   "the overlay seen long before two unshown changes: off since")
+        expectTrue(!slackOverlayLooksOff(overlaySeenAt: nil, rowChanges: [at(40), at(59)], now: now),
+                   "a change too recent to judge (the overlay may not have drawn yet) does not count")
+        expectTrue(!slackOverlayLooksOff(overlaySeenAt: at(55), rowChanges: [at(40), at(50)], now: now),
+                   "the overlay seen after the changes: on")
+    }
+    do {
+        let said = (index: 12, key: SegmentKey(speaker: "A", text: "Bonjour"))
+        expectTrue(slackCaptionsAdvanced(from: said, to: (index: 13, key: SegmentKey(speaker: "B", text: "Salut"))),
+                   "a new row in the Captions list is speech")
+        expectTrue(slackCaptionsAdvanced(from: said, to: (index: 12, key: SegmentKey(speaker: "A", text: "Bonjour à tous"))),
+                   "the newest row growing is speech")
+        expectTrue(!slackCaptionsAdvanced(from: said, to: (index: 4, key: SegmentKey(speaker: "C", text: "Plus tôt"))),
+                   "the list scrolled up is not speech")
+        expectTrue(!slackCaptionsAdvanced(from: said, to: said), "scrolled back down to the same row is not speech")
+    }
     expectTrue(isSlackCaptionsMenuItem("Afficher les sous-titres"), "French ⋮ menu captions entry")
     expectTrue(isSlackCaptionsMenuItem("Show captions"), "English ⋮ menu captions entry")
     expectTrue(!isSlackCaptionsMenuItem("Langue de l’appel d’équipe"), "the language submenu is not the captions one")
@@ -1503,6 +1534,13 @@ do {
     expectTrue(isSlackLeaveButton(description: "Quitter l’appel d’équipe", classes: []), "French Leave button, typographic apostrophes")
     expectTrue(isSlackLeaveButton(description: "", classes: ["c-button-unstyled", "leaveButton__wzISw"]), "Leave button by its class, any language")
     expectTrue(!isSlackLeaveButton(description: "Quitter", classes: ["c-button"]), "another button is not the Leave button")
+    expectTrue(isSlackBringHuddleToFront(description: "Bring huddle to front", classes: ["c-button-unstyled", "Dv5VpC", "IaOKuz"]),
+               "the main window's bottom bar, by its English label, with obfuscated classes")
+    expectTrue(isSlackBringHuddleToFront(description: "Amener l\u{2019}appel d\u{2019}équipe au premier plan", classes: []),
+               "the main window's bottom bar, by its French label")
+    expectTrue(isSlackBringHuddleToFront(description: "", classes: ["openHuddleWindow__x1"]), "the bottom bar by its old class")
+    expectTrue(!isSlackBringHuddleToFront(description: "More actions", classes: ["c-button-unstyled", "Dv5VpC"]),
+               "the huddle window's ⋮ beside Leave is not the bottom bar")
     expectEqual(slackHuddleCandidates(titles: ["x - Slack [Main]"]), [],
                 "main window alone means no search")
 
