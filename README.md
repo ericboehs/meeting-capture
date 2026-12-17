@@ -593,6 +593,37 @@ until it has been seen. `tests/run.sh` fails on an empty label unless the
 test lists it as a known gap. Zoom and Meet have only been seen in English,
 so their labels are not in the table yet.
 
+### Choosing what to anchor on
+
+Every app redesigns, renames and rebuilds its interface, so anchor on what
+changes least. In order of preference:
+
+1. A DOM id or AXIdentifier that names the element: `hangup-button`,
+   `call-duration-custom`, `huddle-language-fr-FR`. It counts as stable only
+   once it has been seen the same in two sessions, or in two interface
+   languages.
+2. The element's AX role and a label from `interfaceLanguages`.
+3. Structure: role, parent, neighbours.
+
+Never use one of these alone. Use them only to narrow a search or confirm a
+match:
+
+- Class names, hashed or readable. Hashed ones change with a build: Slack's
+  Leave button was `leaveButton__wzISw` in November 2026 and `wzISwT` a month
+  later. Readable ones follow redesigns, and their names show it:
+  `p-ia4_client`, `p-window_layout_wrapper--multi-view--tahoe`.
+- Ids that are generated or numbered: `menu-21206-6`, a modal's UUID, a
+  virtual list's row number, `roster-title-section-2`.
+- Positions: the nth window, menu item or child.
+
+When an attribute has gone missing in a past version, keep the label as a
+fallback. Newer Teams builds dropped the roster's section ids, for one.
+When no anchor is found, say so in the daemon's log so the drift shows. For
+example, when it does not know the ⋮ menu's caption options by title, it
+logs that it is taking them by position. Code written before this rule still
+anchors on class names in places, Slack's mostly, and moves off them as it
+is touched.
+
 ## Tests
 
 The pure logic (clock parsing, timestamps, slugs, wrapping, caption-segment
