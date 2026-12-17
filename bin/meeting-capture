@@ -3466,12 +3466,8 @@ func captureSlackRoster(pid: pid_t, deadline: Date? = nil) -> RosterOutcome {
     AXUIElementSetMessagingTimeout(app, 5.0)
     let windows = axWindows(app)
     let titles = windows.map { axString($0, kAXTitleAttribute) }
-    let leave = { (e: AXUIElement) in
-        axString(e, kAXRoleAttribute) == kAXButtonRole
-            && isSlackLeaveButton(description: axDescription(e), classes: axClasses(e))
-    }
     guard let window = slackHuddleCandidates(titles: titles).map({ windows[$0] })
-        .first(where: { findElement(from: $0, where: leave) != nil })
+        .first(where: { slackHuddleLeaveButton(in: $0) != nil })
     else { return .failed("no Slack huddle is running") }
     let cells = findElements(from: window, limit: 400) { axClasses($0).contains("p-huddle_peer_tile") }
     let names = slackRosterNames(cells.map {
@@ -3549,6 +3545,30 @@ func isSlackLeaveButton(description: String, classes: [String]) -> Bool {
     let label = description.replacingOccurrences(of: "\u{2019}", with: "'")
     return ["Leave Huddle", "Quitter l'appel d'équipe"].contains(label)
         || classes.contains { $0.hasPrefix("leaveButton__") }
+}
+
+/// The main window's bottom bar, shown while the huddle window is elsewhere,
+/// has a Leave button of its own beside « Amener l'appel d'équipe au premier
+/// plan » / "Bring huddle to front". That button gives the bar away. Its
+/// class used to be "openHuddleWindow…", but Slack now ships
+/// obfuscated class names ("IaOKuz"), so it is known by its label as well:
+/// matching only the class let the main window pass for the huddle window,
+/// and its captions were looked for where there are none (2026-12-17).
+func isSlackBringHuddleToFront(description: String, classes: [String]) -> Bool {
+    let label = description.replacingOccurrences(of: "\u{2019}", with: "'")
+    return ["Bring huddle to front", "Amener l'appel d'équipe au premier plan"].contains(label)
+        || classes.contains { $0.hasPrefix("openHuddleWindow") }
+}
+
+/// The huddle window's Leave button, never the main window's bottom-bar one.
+func slackHuddleLeaveButton(in window: AXUIElement) -> AXUIElement? {
+    findElement(from: window) {
+        axString($0, kAXRoleAttribute) == kAXButtonRole
+            && isSlackLeaveButton(description: axDescription($0), classes: axClasses($0))
+            && !(axParent($0).map(axChildren) ?? []).contains { sibling in
+                isSlackBringHuddleToFront(description: axDescription(sibling), classes: axClasses(sibling))
+            }
+    }
 }
 
 // Slack is Electron: its tree starts switched off until woken, and its
@@ -3655,17 +3675,10 @@ final class SlackApp: MeetingApp {
     /// huddle costs one subtree walk per poll rather than one per window.
     private var cachedHuddleWindow: AXUIElement?
 
-    /// Not the one in the main window's bottom bar either, which Slack shows
-    /// while the huddle window is elsewhere, beside « Amener l'appel d'équipe
-    /// au premier plan » (class openHuddleWindow…).
+    /// Not the one in the main window's bottom bar either (see
+    /// isSlackBringHuddleToFront).
     private func leaveButton(in window: AXUIElement) -> AXUIElement? {
-        findElement(from: window) {
-            axString($0, kAXRoleAttribute) == kAXButtonRole
-                && isSlackLeaveButton(description: axDescription($0), classes: axClasses($0))
-                && !(axParent($0).map(axChildren) ?? []).contains { sibling in
-                    axClasses(sibling).contains { $0.hasPrefix("openHuddleWindow") }
-                }
-        }
+        slackHuddleLeaveButton(in: window)
     }
 
     /// Search the huddle-looking windows only, never the main workspace

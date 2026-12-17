@@ -1534,6 +1534,13 @@ do {
     expectTrue(isSlackLeaveButton(description: "Quitter l’appel d’équipe", classes: []), "French Leave button, typographic apostrophes")
     expectTrue(isSlackLeaveButton(description: "", classes: ["c-button-unstyled", "leaveButton__wzISw"]), "Leave button by its class, any language")
     expectTrue(!isSlackLeaveButton(description: "Quitter", classes: ["c-button"]), "another button is not the Leave button")
+    expectTrue(isSlackBringHuddleToFront(description: "Bring huddle to front", classes: ["c-button-unstyled", "Dv5VpC", "IaOKuz"]),
+               "the main window's bottom bar, by its English label, with obfuscated classes")
+    expectTrue(isSlackBringHuddleToFront(description: "Amener l\u{2019}appel d\u{2019}équipe au premier plan", classes: []),
+               "the main window's bottom bar, by its French label")
+    expectTrue(isSlackBringHuddleToFront(description: "", classes: ["openHuddleWindow__x1"]), "the bottom bar by its old class")
+    expectTrue(!isSlackBringHuddleToFront(description: "More actions", classes: ["c-button-unstyled", "Dv5VpC"]),
+               "the huddle window's ⋮ beside Leave is not the bottom bar")
     expectEqual(slackHuddleCandidates(titles: ["x - Slack [Main]"]), [],
                 "main window alone means no search")
 
